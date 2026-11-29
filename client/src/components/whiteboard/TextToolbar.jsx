@@ -24,11 +24,14 @@ export default function TextToolbar({ object, onChange }) {
       <select
         className="text-font-family"
         value={object.fontFamily}
+        style={{ fontFamily: object.fontFamily }}
         aria-label="Font family"
         onChange={(event) => onChange({ fontFamily: event.target.value })}
       >
         {FONTS.map((font) => (
-          <option key={font} value={font}>{font}</option>
+          <option key={font} value={font} style={{ fontFamily: font }}>
+            {font}
+          </option>
         ))}
       </select>
 
@@ -121,7 +124,7 @@ export default function TextToolbar({ object, onChange }) {
         <span>Opacity</span>
         <input
           type="range"
-          min="10"
+          min="0"
           max="100"
           value={Math.round(object.opacity * 100)}
           aria-label="Text opacity"

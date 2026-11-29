@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   Ellipse,
   Group,
+  Image as KonvaImage,
   Layer,
   Line,
   Rect,
@@ -10,6 +11,12 @@ import {
   Text,
   Transformer,
 } from "react-konva";
+import {
+  distance,
+  pointToSegmentDistance,
+  recognizeStroke,
+} from "./shapeRecognition.js";
+import { eraseStrokeAtPoint } from "./eraserGeometry.js";
 
 const MIN_SCALE = 0.1;
 const MAX_SCALE = 4;
@@ -42,131 +49,147 @@ function nearestSide(shape, point) {
   ).side;
 }
 
-function distance(a, b) {
-  return Math.hypot(a.x - b.x, a.y - b.y);
-}
-
-function pointToSegmentDistance(point, start, end) {
-  const lengthSquared = (end.x - start.x) ** 2 + (end.y - start.y) ** 2;
-  if (lengthSquared === 0) return distance(point, start);
-  const amount = Math.max(
-    0,
-    Math.min(
-      1,
-      ((point.x - start.x) * (end.x - start.x) +
-        (point.y - start.y) * (end.y - start.y)) /
-        lengthSquared,
-    ),
-  );
-  return distance(point, {
-    x: start.x + amount * (end.x - start.x),
-    y: start.y + amount * (end.y - start.y),
-  });
-}
-
-function recognizeStroke(points) {
-  if (points.length < 5) return null;
-  const xs = points.map((point) => point.x);
-  const ys = points.map((point) => point.y);
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const minY = Math.min(...ys);
-  const maxY = Math.max(...ys);
-  const width = maxX - minX;
-  const height = maxY - minY;
-  if (width < 20 && height < 20) return null;
-
-  const start = points[0];
-  const end = points[points.length - 1];
-  let perimeter = 0;
-  for (let index = 1; index < points.length; index += 1) {
-    perimeter += distance(points[index - 1], points[index]);
+function pointInPolygon(point, vertices) {
+  let inside = false;
+  for (let index = 0, previous = vertices.length - 1; index < vertices.length; previous = index, index += 1) {
+    const currentPoint = vertices[index];
+    const previousPoint = vertices[previous];
+    const intersects =
+      currentPoint.y > point.y !== previousPoint.y > point.y &&
+      point.x <
+        ((previousPoint.x - currentPoint.x) * (point.y - currentPoint.y)) /
+          (previousPoint.y - currentPoint.y) +
+          currentPoint.x;
+    if (intersects) inside = !inside;
   }
-  const closed = distance(start, end) < Math.max(width, height) * 0.28;
+  return inside;
+}
 
-  if (closed && perimeter > 40) {
-    const centerX = (minX + maxX) / 2;
-    const centerY = (minY + maxY) / 2;
-    const radii = points.map((point) =>
-      Math.hypot(point.x - centerX, point.y - centerY),
+function objectContainsPoint(object, point) {
+  if (
+    !Number.isFinite(object.x) ||
+    !Number.isFinite(object.y) ||
+    !Number.isFinite(object.width) ||
+    !Number.isFinite(object.height)
+  ) return false;
+
+  const padding = (object.strokeWidth ?? 0) / 2 + 2;
+  if (object.type === "ellipse") {
+    const radiusX = object.width / 2 + padding;
+    const radiusY = object.height / 2 + padding;
+    return (
+      ((point.x - (object.x + object.width / 2)) / radiusX) ** 2 +
+      ((point.y - (object.y + object.height / 2)) / radiusY) ** 2
+    ) <= 1;
+  }
+  if (object.type === "triangle" || object.type === "diamond") {
+    const sides = object.type === "triangle" ? 3 : 4;
+    const radius = Math.max(Math.min(object.width, object.height) / 2, 1) + padding;
+    const rotation = ((object.rotation ?? 0) + (object.type === "diamond" ? 45 : 0)) * Math.PI / 180;
+    const vertices = Array.from({ length: sides }, (_, index) => {
+      const angle = (index * Math.PI * 2) / sides - Math.PI / 2 + rotation;
+      return {
+        x: object.x + object.width / 2 + Math.cos(angle) * radius,
+        y: object.y + object.height / 2 + Math.sin(angle) * radius,
+      };
+    });
+    return pointInPolygon(point, vertices) || vertices.some((vertex, index) =>
+      pointToSegmentDistance(point, vertex, vertices[(index + 1) % vertices.length]) <= padding,
     );
-    const meanRadius = radii.reduce((sum, radius) => sum + radius, 0) / radii.length;
-    const radialError = radii.reduce(
-      (sum, radius) => sum + Math.abs(radius - meanRadius),
-      0,
-    ) / radii.length;
-
-    if (
-      width / Math.max(height, 1) > 0.65 &&
-      width / Math.max(height, 1) < 1.35 &&
-      radialError / Math.max(meanRadius, 1) < 0.22
-    ) {
-      return {
-        id: crypto.randomUUID(),
-        type: "ellipse",
-        x: minX,
-        y: minY,
-        width,
-        height,
-        fill: "#ffffff",
-        stroke: "#17243b",
-        strokeWidth: 2,
-        opacity: 1,
-        dash: [],
-        cornerRadius: 16,
-        locked: false,
-        rotation: 0,
-      };
-    }
-    if (width / Math.max(height, 1) > 0.45) {
-      return {
-        id: crypto.randomUUID(),
-        type: "rectangle",
-        x: minX,
-        y: minY,
-        width,
-        height,
-        fill: "#ffffff",
-        stroke: "#17243b",
-        strokeWidth: 2,
-        opacity: 1,
-        dash: [],
-        cornerRadius: 16,
-        locked: false,
-        rotation: 0,
-      };
-    }
   }
 
-  const endpointDistance = distance(start, end);
-  let deviation = 0;
-  for (const point of points) {
-    deviation += pointToSegmentDistance(point, start, end);
-  }
-  const straightness = deviation / Math.max(points.length * endpointDistance, 1);
-  if (!closed && endpointDistance > 30 && straightness < 0.025) {
-    const isArrow =
-      points.length > 8 &&
-      points.slice(-Math.ceil(points.length * 0.18)).some((point) =>
-        pointToSegmentDistance(point, start, end) >
-        endpointDistance * 0.08,
-      );
-    if (isArrow) {
-      return {
-        id: crypto.randomUUID(),
-        type: "arrow",
-        points: [start.x, start.y, end.x, end.y],
-        stroke: "#17243b",
-        strokeWidth: 2,
-        opacity: 1,
-      };
-    }
-  }
-  return null;
+  return (
+    point.x >= object.x - padding &&
+    point.x <= object.x + object.width + padding &&
+    point.y >= object.y - padding &&
+    point.y <= object.y + object.height + padding
+  );
+}
+
+function CanvasImageObject({
+  object,
+  tool,
+  nodeRefs,
+  selectObject,
+  updateObject,
+  onImageError,
+}) {
+  const [image, setImage] = useState(null);
+
+  useEffect(() => {
+    const element = new window.Image();
+    element.onload = () => setImage(element);
+    element.onerror = () => onImageError("Could not display this image.");
+    element.src = object.src;
+    return () => {
+      element.onload = null;
+      element.onerror = null;
+    };
+  }, [object.src, onImageError]);
+
+  return (
+    <Group
+      ref={(node) => {
+        if (node) nodeRefs.current[object.id] = node;
+        else delete nodeRefs.current[object.id];
+      }}
+      x={object.x}
+      y={object.y}
+      width={object.width}
+      height={object.height}
+      rotation={object.rotation}
+      draggable={tool === "select" && !object.locked}
+      onClick={(event) => selectObject(event, object)}
+      onTap={(event) => selectObject(event, object)}
+      onDragEnd={(event) => updateObject(object.id, { x: event.target.x(), y: event.target.y() })}
+      onTransformEnd={(event) => {
+        const node = event.target;
+        const scaleX = node.scaleX();
+        const scaleY = node.scaleY();
+        node.scaleX(1);
+        node.scaleY(1);
+        const aspectRatio = object.aspectRatio || object.width / object.height;
+        const width = Math.abs(scaleX - 1) >= Math.abs(scaleY - 1)
+          ? object.width * scaleX
+          : object.height * scaleY * aspectRatio;
+        updateObject(object.id, {
+          x: node.x(),
+          y: node.y(),
+          width: Math.max(24, width),
+          height: Math.max(24, width / aspectRatio),
+          rotation: node.rotation(),
+        });
+      }}
+    >
+      {image && (
+        <KonvaImage
+          image={image}
+          width={object.width}
+          height={object.height}
+          opacity={object.opacity}
+        />
+      )}
+      {!image && (
+        <Rect
+          width={object.width}
+          height={object.height}
+          fill="#f1f4f8"
+          stroke="#cbd3df"
+          dash={[6, 4]}
+        />
+      )}
+    </Group>
+  );
 }
 
 export default function InfiniteCanvas({
   tool,
+  onToolChange,
+  shapeType,
+  connectorRoute,
+  connectorArrowStyle,
+  eraserSize,
+  laserDuration,
   view,
   onViewChange,
   gridVisible,
@@ -180,6 +203,7 @@ export default function InfiniteCanvas({
   drawingSize,
   drawingOpacity,
   smartDrawing,
+  onImageError,
 }) {
   const containerRef = useRef(null);
   const stageRef = useRef(null);
@@ -187,9 +211,18 @@ export default function InfiniteCanvas({
   const [draft, setDraft] = useState(null);
   const [draftStroke, setDraftStroke] = useState(null);
   const [draftConnector, setDraftConnector] = useState(null);
+  const [laserStrokes, setLaserStrokes] = useState([]);
   const [editingId, setEditingId] = useState(null);
   const nodeRefs = useRef({});
   const transformerRef = useRef(null);
+  const eraserActiveRef = useRef(false);
+  const lastEraserPointRef = useRef(null);
+  const laserTimeoutsRef = useRef(new Map());
+
+  useEffect(() => () => {
+    laserTimeoutsRef.current.forEach((timeout) => window.clearTimeout(timeout));
+    laserTimeoutsRef.current.clear();
+  }, []);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -281,6 +314,7 @@ export default function InfiniteCanvas({
   }, [size, view]);
 
   const handleStageDragEnd = (event) => {
+    if (event.target !== stageRef.current) return;
     onViewChange((current) => ({
       ...current,
       x: event.target.x(),
@@ -293,59 +327,105 @@ export default function InfiniteCanvas({
     return stage.getRelativePointerPosition();
   };
 
-  const isShapeTool = [
-    "rectangle",
-    "roundedRect",
-    "ellipse",
-    "triangle",
-    "diamond",
-  ].includes(tool);
+  const isShapeTool = tool === "shapes";
 
-  const isConnectorTool = ["line", "elbow", "curved", "arrow"].includes(tool);
+  const isConnectorTool = tool === "connector";
 
-  const eraseAt = (point) => {
-    setObjects((current) => current.filter((object) => {
-      if (object.type === "stroke" || object.type === "highlighter" || object.type === "arrow") {
-        if (!object.points || object.points.length < 4) return true;
-        for (let index = 0; index < object.points.length - 2; index += 2) {
-          if (pointToSegmentDistance(
-            point,
-            { x: object.points[index], y: object.points[index + 1] },
-            { x: object.points[index + 2], y: object.points[index + 3] },
-          ) < 18) {
-            return false;
-          }
-        }
-        return true;
+  const eraseObjectAtPoint = (current, point, radius, allowWholeObject = false) => {
+    for (let index = current.length - 1; index >= 0; index -= 1) {
+      const object = current[index];
+      if (["stroke", "highlighter", "arrow"].includes(object.type)) {
+        const fragments = eraseStrokeAtPoint(
+          object,
+          point,
+          radius + (object.strokeWidth ?? 0) / 2,
+        );
+        if (fragments.length === 1 && fragments[0] === object) continue;
+        return [
+          ...current.slice(0, index),
+          ...fragments,
+          ...current.slice(index + 1),
+        ];
       }
 
-      if (!Number.isFinite(object.x) || !Number.isFinite(object.width)) return true;
-      const inside =
-        point.x >= object.x - 18 &&
-        point.x <= object.x + object.width + 18 &&
-        point.y >= object.y - 18 &&
-        point.y <= object.y + object.height + 18;
-      return !inside;
-    }));
+      if (!allowWholeObject) continue;
+
+      if (object.type === "connector") {
+        const points = getConnectorPoints(object, current);
+        if (!points) continue;
+        let hit = false;
+        for (let pointIndex = 0; pointIndex < points.length - 2; pointIndex += 2) {
+          if (pointToSegmentDistance(
+            point,
+            { x: points[pointIndex], y: points[pointIndex + 1] },
+            { x: points[pointIndex + 2], y: points[pointIndex + 3] },
+          ) <= (object.strokeWidth ?? 2) / 2 + 4) {
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) continue;
+      } else if (!objectContainsPoint(object, point)) {
+        continue;
+      }
+
+      return [...current.slice(0, index), ...current.slice(index + 1)];
+    }
+    return current;
+  };
+
+  const eraseAt = (point, allowWholeObject = true) => {
+    setObjects((current) =>
+      eraseObjectAtPoint(current, point, eraserSize / 2, allowWholeObject),
+    );
+  };
+
+  const eraseAlongPath = (start, end) => {
+    const spacing = Math.max(2, eraserSize / 4);
+    const steps = Math.max(1, Math.ceil(distance(start, end) / spacing));
+    setObjects((current) => {
+      let next = current;
+      for (let index = 1; index <= steps; index += 1) {
+        const amount = index / steps;
+        next = eraseObjectAtPoint(next, {
+          x: start.x + (end.x - start.x) * amount,
+          y: start.y + (end.y - start.y) * amount,
+        }, eraserSize / 2, false);
+      }
+      return next;
+    });
   };
 
   const handleMouseDown = (event) => {
     if (tool === "hand") return;
     const point = getWorldPoint(event);
+    if (!point) return;
+    if (isShapeTool) {
+      if (event.target !== event.target.getStage()) return;
+      setDraft({
+        type: shapeType,
+        startX: point.x,
+        startY: point.y,
+        x: point.x,
+        y: point.y,
+        width: 0,
+        height: 0,
+      });
+      setSelectedIds([]);
+      return;
+    }
 
     if (isConnectorTool) {
-      if (!point) return;
-      const sourceShape = [...objects]
-        .reverse()
-        .find((object) =>
-          ["rectangle", "roundedRect", "ellipse", "triangle", "diamond", "text"].includes(object.type) &&
-          point.x >= object.x &&
-          point.x <= object.x + object.width &&
-          point.y >= object.y &&
-          point.y <= object.y + object.height,
-        );
+      const sourceShape = [...objects].reverse().find((object) =>
+        ["rectangle", "roundedRect", "ellipse", "triangle", "diamond", "text"].includes(object.type) &&
+        point.x >= object.x &&
+        point.x <= object.x + object.width &&
+        point.y >= object.y &&
+        point.y <= object.y + object.height,
+      );
       setDraftConnector({
-        tool,
+        route: connectorRoute,
+        arrowStyle: connectorArrowStyle,
         start: point,
         end: point,
         sourceShapeId: sourceShape?.id,
@@ -355,15 +435,19 @@ export default function InfiniteCanvas({
       return;
     }
 
-    if (tool === "pen" || tool === "highlighter") {
-      if (!point) return;
+    if (tool === "pen" || tool === "highlighter" || tool === "laser") {
+      const isLaser = tool === "laser";
       setDraftStroke({
         id: crypto.randomUUID(),
-        type: tool,
+        type: isLaser ? "laser" : tool === "highlighter" ? "highlighter" : "stroke",
         points: [point.x, point.y],
-        stroke: drawingColor,
-        strokeWidth: tool === "highlighter" ? Math.max(drawingSize, 16) : drawingSize,
-        opacity: tool === "highlighter" ? Math.min(drawingOpacity, 0.35) : drawingOpacity,
+        stroke: isLaser ? "#22d3ee" : drawingColor,
+        strokeWidth: isLaser
+          ? Math.max(drawingSize, 3)
+          : tool === "highlighter" ? Math.max(drawingSize, 16) : drawingSize,
+        opacity: isLaser
+          ? 1
+          : tool === "highlighter" ? Math.min(drawingOpacity, 0.35) : drawingOpacity,
         tension: 0.45,
         lineCap: "round",
         lineJoin: "round",
@@ -373,28 +457,62 @@ export default function InfiniteCanvas({
     }
 
     if (tool === "eraser") {
-      if (point) eraseAt(point);
+      eraserActiveRef.current = true;
+      lastEraserPointRef.current = point;
+      eraseAt(point);
       return;
     }
 
     if (event.target !== event.target.getStage()) return;
 
-    if (isShapeTool) {
-      const point = getWorldPoint(event);
-      if (!point) return;
-      setDraft({ type: tool, startX: point.x, startY: point.y, x: point.x, y: point.y, width: 0, height: 0 });
+    if (tool === "text") {
+      const object = {
+        id: crypto.randomUUID(),
+        type: "text",
+        x: point.x,
+        y: point.y,
+        width: 240,
+        height: 48,
+        text: "",
+        fontFamily: "Inter",
+        fontSize: 24,
+        bold: false,
+        italic: false,
+        underline: false,
+        align: "left",
+        textColor: "#17243b",
+        background: "#ffffff",
+        opacity: 1,
+        lineHeight: 1.2,
+        locked: false,
+        rotation: 0,
+      };
+      setObjects((current) => [...current, object]);
+      setSelectedIds([object.id]);
+      setEditingId(object.id);
     } else if (tool === "select") {
       setSelectedIds([]);
     }
   };
 
   const handleMouseMove = (event) => {
-    if (draftConnector) {
+    if (draft || draftConnector) {
       const point = getWorldPoint(event);
-      if (point) setDraftConnector((current) => ({ ...current, end: point }));
+      if (!point) return;
+      if (draft) {
+        setDraft((current) => ({
+          ...current,
+          x: Math.min(current.startX, point.x),
+          y: Math.min(current.startY, point.y),
+          width: Math.abs(point.x - current.startX),
+          height: Math.abs(point.y - current.startY),
+        }));
+      }
+      if (draftConnector) {
+        setDraftConnector((current) => ({ ...current, end: point }));
+      }
       return;
     }
-
     if (draftStroke) {
       const point = getWorldPoint(event);
       if (!point) return;
@@ -406,238 +524,21 @@ export default function InfiniteCanvas({
     }
 
     if (tool === "eraser") {
+      if (!eraserActiveRef.current) return;
       const point = getWorldPoint(event);
-      if (point) eraseAt(point);
+      if (point) {
+        const previousPoint = lastEraserPointRef.current;
+        if (previousPoint) eraseAlongPath(previousPoint, point);
+        lastEraserPointRef.current = point;
+      }
       return;
     }
 
-    if (!draft) return;
-    const point = getWorldPoint(event);
-    if (!point) return;
-    setDraft((current) => ({
-      ...current,
-      x: Math.min(current.startX, point.x),
-      y: Math.min(current.startY, point.y),
-      width: Math.abs(point.x - current.startX),
-      height: Math.abs(point.y - current.startY),
-    }));
   };
 
   const handleMouseUp = () => {
-    if (draftConnector) {
-      const targetShape = [...objects]
-        .reverse()
-        .find((object) =>
-          ["rectangle", "roundedRect", "ellipse", "triangle", "diamond", "text"].includes(object.type) &&
-          draftConnector.end.x >= object.x &&
-          draftConnector.end.x <= object.x + object.width &&
-          draftConnector.end.y >= object.y &&
-          draftConnector.end.y <= object.y + object.height,
-        );
-      const sourceShape = objects.find((object) => object.id === draftConnector.sourceShapeId);
-
-      if (sourceShape && targetShape && sourceShape.id !== targetShape.id) {
-        const sourceSide = nearestSide(sourceShape, draftConnector.start);
-        const targetSide = nearestSide(targetShape, draftConnector.end);
-        const connector = {
-          id: crypto.randomUUID(),
-          type: "connector",
-          sourceShapeId: sourceShape.id,
-          targetShapeId: targetShape.id,
-          sourceSide,
-          targetSide,
-          route: draftConnector.tool === "elbow"
-            ? "elbow"
-            : draftConnector.tool === "curved"
-              ? "curved"
-              : "straight",
-          arrowStyle: draftConnector.tool === "arrow" ? "end" : "none",
-          stroke: "#5368cf",
-          strokeWidth: 2,
-          opacity: 1,
-        };
-        setObjects((current) => [...current, connector]);
-        setSelectedIds([connector.id]);
-      }
-      setDraftConnector(null);
-      return;
-    }
-
-    if (draftStroke) {
-      const pairs = [];
-      for (let index = 0; index < draftStroke.points.length; index += 2) {
-        pairs.push({ x: draftStroke.points[index], y: draftStroke.points[index + 1] });
-      }
-      const stroke = { ...draftStroke };
-      setObjects((current) => {
-        if (smartDrawing && pairs.length >= 5) {
-          const recognized = recognizeStroke(pairs);
-          if (recognized) return [...current, recognized];
-        }
-        return [...current, stroke];
-      });
-      setDraftStroke(null);
-      return;
-    }
-
-    if (!draft) return;
-    const width = draft.width > 8 ? draft.width : 160;
-    const height = draft.height > 8 ? draft.height : 120;
-    const object = {
-      id: crypto.randomUUID(),
-      type: draft.type,
-      x: draft.width > 8 ? draft.x : draft.startX,
-      y: draft.height > 8 ? draft.y : draft.startY,
-      width,
-      height,
-      fill: "#ffffff",
-      stroke: "#17243b",
-      strokeWidth: 2,
-      opacity: 1,
-      dash: [],
-      cornerRadius: 16,
-      locked: false,
-      rotation: 0,
-    };
-    setObjects((current) => [...current, object]);
-    setSelectedIds([object.id]);
-    setDraft(null);
-  };
-
-  const selectObject = (event, object) => {
-    event.cancelBubble = true;
-    if (object.locked && !event.evt.shiftKey) {
-      setSelectedIds([object.id]);
-      return;
-    }
-    if (event.evt.shiftKey) {
-      setSelectedIds((current) =>
-        current.includes(object.id)
-          ? current.filter((id) => id !== object.id)
-          : [...current, object.id],
-      );
-    } else {
-      setSelectedIds([object.id]);
-    }
-  };
-
-  const handleStageClick = (event) => {
-    if (tool !== "text" || event.target !== event.target.getStage()) return;
-    const point = getWorldPoint(event);
-    if (!point) return;
-    const object = {
-      id: crypto.randomUUID(),
-      type: "text",
-      x: point.x,
-      y: point.y,
-      width: 240,
-      height: 48,
-      text: "",
-      fontFamily: "Inter",
-      fontSize: 24,
-      bold: false,
-      italic: false,
-      underline: false,
-      align: "left",
-      textColor: "#17243b",
-      background: "#ffffff",
-      opacity: 1,
-      lineHeight: 1.2,
-      locked: false,
-      rotation: 0,
-    };
-    setObjects((current) => [...current, object]);
-    setSelectedIds([object.id]);
-    setEditingId(object.id);
-  };
-
-  const handleCanvasPointerDown = (event) => {
-    const rect = containerRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const point = {
-      x: (event.clientX - rect.left - view.x) / view.scale,
-      y: (event.clientY - rect.top - view.y) / view.scale,
-    };
-    if (isShapeTool) {
-      setDraft({
-        type: tool,
-        startX: point.x,
-        startY: point.y,
-        x: point.x,
-        y: point.y,
-        width: 0,
-        height: 0,
-      });
-      setSelectedIds([]);
-      return;
-    }
-    if (isConnectorTool) {
-      const sourceShape = [...objects].reverse().find((object) =>
-        ["rectangle", "roundedRect", "ellipse", "triangle", "diamond", "text"].includes(object.type) &&
-        point.x >= object.x &&
-        point.x <= object.x + object.width &&
-        point.y >= object.y &&
-        point.y <= object.y + object.height,
-      );
-      setDraftConnector({
-        tool,
-        start: point,
-        end: point,
-        sourceShapeId: sourceShape?.id,
-        sourceSide: sourceShape ? nearestSide(sourceShape, point) : null,
-      });
-      setSelectedIds([]);
-      return;
-    }
-    if (tool !== "text") return;
-    const object = {
-      id: crypto.randomUUID(),
-      type: "text",
-      x: point.x,
-      y: point.y,
-      width: 240,
-      height: 48,
-      text: "",
-      fontFamily: "Inter",
-      fontSize: 24,
-      bold: false,
-      italic: false,
-      underline: false,
-      align: "left",
-      textColor: "#17243b",
-      background: "#ffffff",
-      opacity: 1,
-      lineHeight: 1.2,
-      locked: false,
-      rotation: 0,
-    };
-    setObjects((current) => [...current, object]);
-    setSelectedIds([object.id]);
-    setEditingId(object.id);
-  };
-
-  const handleCanvasPointerMove = (event) => {
-    const rect = containerRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const point = {
-      x: (event.clientX - rect.left - view.x) / view.scale,
-      y: (event.clientY - rect.top - view.y) / view.scale,
-    };
-    if (draft) {
-      setDraft((current) => ({
-        ...current,
-        x: Math.min(current.startX, point.x),
-        y: Math.min(current.startY, point.y),
-        width: Math.abs(point.x - current.startX),
-        height: Math.abs(point.y - current.startY),
-      }));
-    }
-    if (draftConnector) {
-      setDraftConnector((current) => ({ ...current, end: point }));
-    }
-  };
-
-  const handleCanvasPointerUp = () => {
+    eraserActiveRef.current = false;
+    lastEraserPointRef.current = null;
     if (draft) {
       const width = draft.width > 8 ? draft.width : 160;
       const height = draft.height > 8 ? draft.height : 120;
@@ -660,7 +561,10 @@ export default function InfiniteCanvas({
       setObjects((current) => [...current, object]);
       setSelectedIds([object.id]);
       setDraft(null);
+      onToolChange("select");
+      return;
     }
+
     if (draftConnector) {
       const targetShape = [...objects].reverse().find((object) =>
         ["rectangle", "roundedRect", "ellipse", "triangle", "diamond", "text"].includes(object.type) &&
@@ -678,12 +582,8 @@ export default function InfiniteCanvas({
           targetShapeId: targetShape.id,
           sourceSide: nearestSide(sourceShape, draftConnector.start),
           targetSide: nearestSide(targetShape, draftConnector.end),
-          route: draftConnector.tool === "elbow"
-            ? "elbow"
-            : draftConnector.tool === "curved"
-              ? "curved"
-              : "straight",
-          arrowStyle: draftConnector.tool === "arrow" ? "end" : "none",
+          route: draftConnector.route,
+          arrowStyle: draftConnector.arrowStyle,
           stroke: "#5368cf",
           strokeWidth: 2,
           opacity: 1,
@@ -692,7 +592,90 @@ export default function InfiniteCanvas({
         setSelectedIds([connector.id]);
       }
       setDraftConnector(null);
+      onToolChange("select");
+      return;
     }
+
+    if (draftStroke) {
+      if (draftStroke.type === "laser") {
+        const laserStroke = { ...draftStroke };
+        setLaserStrokes((current) => [...current, laserStroke]);
+        const timeout = window.setTimeout(() => {
+          setLaserStrokes((current) =>
+            current.filter((stroke) => stroke.id !== laserStroke.id),
+          );
+          laserTimeoutsRef.current.delete(laserStroke.id);
+        }, laserDuration * 1000);
+        laserTimeoutsRef.current.set(laserStroke.id, timeout);
+        setDraftStroke(null);
+        return;
+      }
+
+      const pairs = [];
+      for (let index = 0; index < draftStroke.points.length; index += 2) {
+        pairs.push({ x: draftStroke.points[index], y: draftStroke.points[index + 1] });
+      }
+      const stroke = { ...draftStroke };
+      const recognized = smartDrawing && pairs.length >= 5
+        ? recognizeStroke(pairs)
+        : null;
+      setObjects((current) => [...current, recognized ?? stroke]);
+      if (recognized && ["rectangle", "ellipse", "triangle", "diamond"].includes(recognized.type)) {
+        setSelectedIds([recognized.id]);
+        onToolChange("select");
+      }
+      setDraftStroke(null);
+    }
+  };
+
+  const selectObject = (event, object) => {
+    event.cancelBubble = true;
+    if (object.locked && !event.evt.shiftKey) {
+      setSelectedIds([object.id]);
+      return;
+    }
+    if (event.evt.shiftKey) {
+      setSelectedIds((current) =>
+        current.includes(object.id)
+          ? current.filter((id) => id !== object.id)
+          : [...current, object.id],
+      );
+    } else {
+      setSelectedIds([object.id]);
+    }
+  };
+
+  const getConnectorPoints = (connector, currentObjects = objects) => {
+    const source = currentObjects.find((object) => object.id === connector.sourceShapeId);
+    const target = currentObjects.find((object) => object.id === connector.targetShapeId);
+    if (!source || !target) return null;
+
+    const start = attachmentPoint(source, connector.sourceSide);
+    const end = attachmentPoint(target, connector.targetSide);
+
+    if (connector.route === "elbow") {
+      const horizontal = Math.abs(end.x - start.x) >= Math.abs(end.y - start.y);
+      if (horizontal) {
+        const middleX = (start.x + end.x) / 2;
+        return [start.x, start.y, middleX, start.y, middleX, end.y, end.x, end.y];
+      }
+      const middleY = (start.y + end.y) / 2;
+      return [start.x, start.y, start.x, middleY, end.x, middleY, end.x, end.y];
+    }
+    if (connector.route === "curved") {
+      const dx = (end.x - start.x) * 0.45;
+      return [
+        start.x,
+        start.y,
+        start.x + dx,
+        start.y,
+        end.x - dx,
+        end.y,
+        end.x,
+        end.y,
+      ];
+    }
+    return [start.x, start.y, end.x, end.y];
   };
 
   const renderShape = (object, preview = false) => {
@@ -702,40 +685,6 @@ export default function InfiniteCanvas({
       strokeWidth: object.strokeWidth,
       opacity: object.opacity,
       dash: object.dash,
-    };
-
-    const getConnectorPoints = (connector) => {
-      const source = objects.find((object) => object.id === connector.sourceShapeId);
-      const target = objects.find((object) => object.id === connector.targetShapeId);
-      if (!source || !target) return null;
-
-      const start = attachmentPoint(source, connector.sourceSide);
-      const end = attachmentPoint(target, connector.targetSide);
-
-      if (connector.route === "elbow") {
-        const horizontal = Math.abs(end.x - start.x) >= Math.abs(end.y - start.y);
-        if (horizontal) {
-          const middleX = (start.x + end.x) / 2;
-          return [start.x, start.y, middleX, start.y, middleX, end.y, end.x, end.y];
-        }
-        const middleY = (start.y + end.y) / 2;
-        return [start.x, start.y, start.x, middleY, end.x, middleY, end.x, end.y];
-      }
-      if (connector.route === "curved") {
-        const dx = (end.x - start.x) * 0.45;
-        const dy = (end.y - start.y) * 0.45;
-        return [
-          start.x,
-          start.y,
-          start.x + dx,
-          start.y,
-          end.x - dx,
-          end.y,
-          end.x,
-          end.y,
-        ];
-      }
-      return [start.x, start.y, end.x, end.y];
     };
 
     if (object.type === "ellipse") {
@@ -771,13 +720,39 @@ export default function InfiniteCanvas({
     );
   };
 
+  const renderLaserStroke = (stroke, key) => (
+    <Group key={key} listening={false}>
+      <Line
+        points={stroke.points}
+        stroke="#22d3ee"
+        strokeWidth={stroke.strokeWidth * 3}
+        opacity={0.45}
+        tension={stroke.tension}
+        lineCap="round"
+        lineJoin="round"
+        shadowColor="#22d3ee"
+        shadowBlur={18}
+        shadowOpacity={0.9}
+      />
+      <Line
+        points={stroke.points}
+        stroke="#e0faff"
+        strokeWidth={Math.max(2, stroke.strokeWidth * 0.7)}
+        opacity={stroke.opacity}
+        tension={stroke.tension}
+        lineCap="round"
+        lineJoin="round"
+        shadowColor="#22d3ee"
+        shadowBlur={8}
+        shadowOpacity={1}
+      />
+    </Group>
+  );
+
   return (
     <div
       ref={containerRef}
       className="infinite-canvas"
-      onMouseDown={handleCanvasPointerDown}
-      onMouseMove={handleCanvasPointerMove}
-      onMouseUp={handleCanvasPointerUp}
       style={{
         backgroundImage: gridVisible
           ? "linear-gradient(to right, #e8edf4 1px, transparent 1px), linear-gradient(to bottom, #e8edf4 1px, transparent 1px)"
@@ -856,6 +831,19 @@ export default function InfiniteCanvas({
       >
         <Layer>
           {objects.map((object) => {
+            if (object.type === "image") {
+              return (
+                <CanvasImageObject
+                  key={object.id}
+                  object={object}
+                  tool={tool}
+                  nodeRefs={nodeRefs}
+                  selectObject={selectObject}
+                  updateObject={updateObject}
+                  onImageError={onImageError}
+                />
+              );
+            }
             if (object.type === "connector") {
               const points = getConnectorPoints(object);
               if (!points) return null;
@@ -931,7 +919,6 @@ export default function InfiniteCanvas({
                     fill={object.background}
                     opacity={object.opacity}
                     cornerRadius={8}
-                    listening={false}
                   />
                   <Text
                     text={object.text || " "}
@@ -945,7 +932,7 @@ export default function InfiniteCanvas({
                     align={object.align}
                     fill={object.textColor}
                     lineHeight={object.lineHeight}
-                    opacity={editingId === object.id ? 0.15 : 1}
+                    opacity={object.opacity * (editingId === object.id ? 0.15 : 1)}
                     listening={false}
                   />
                 </Group>
@@ -980,7 +967,7 @@ export default function InfiniteCanvas({
                 width={object.width}
                 height={object.height}
                 rotation={object.rotation}
-                draggable={tool === "select" && !object.locked}
+                draggable={(tool === "select" || isShapeTool) && !object.locked}
                 onClick={(event) => selectObject(event, object)}
                 onTap={(event) => selectObject(event, object)}
                 onDragEnd={(event) => {
@@ -1005,17 +992,22 @@ export default function InfiniteCanvas({
               </Group>
             );
           })}
+          {laserStrokes.map((stroke) => renderLaserStroke(stroke, stroke.id))}
           {draftStroke && (
-            <Line
-              points={draftStroke.points}
-              stroke={draftStroke.stroke}
-              strokeWidth={draftStroke.strokeWidth}
-              opacity={draftStroke.opacity}
-              tension={draftStroke.tension}
-              lineCap="round"
-              lineJoin="round"
-              listening={false}
-            />
+            draftStroke.type === "laser"
+              ? renderLaserStroke(draftStroke, "laser-draft")
+              : (
+                <Line
+                  points={draftStroke.points}
+                  stroke={draftStroke.stroke}
+                  strokeWidth={draftStroke.strokeWidth}
+                  opacity={draftStroke.opacity}
+                  tension={draftStroke.tension}
+                  lineCap="round"
+                  lineJoin="round"
+                  listening={false}
+                />
+              )
           )}
           {draftConnector && (
             <Line
@@ -1071,7 +1063,6 @@ export default function InfiniteCanvas({
               anchorSize={8}
               anchorCornerRadius={3}
               keepRatio={false}
-              shouldOverdrawWholeArea
             />
           )}
         </Layer>

@@ -1,18 +1,12 @@
 import {
-  Circle,
   Eraser,
   Hand,
   Highlighter,
   Image,
   MousePointer2,
   PenTool,
-  RectangleHorizontal,
+  Sparkles,
   Shapes,
-  Square,
-  Triangle,
-  Diamond,
-  MoveRight,
-  CornerDownRight,
   Route,
   StickyNote,
   TextCursorInput,
@@ -23,31 +17,26 @@ const tools = [
   { id: "hand", label: "Hand", icon: Hand, available: true, shortcut: "H" },
   { id: "pen", label: "Pen", icon: PenTool, available: true, shortcut: "P" },
   { id: "highlighter", label: "Highlighter", icon: Highlighter, available: true },
+  { id: "laser", label: "Laser Pointer", icon: Sparkles, available: true, hint: "temporary neon drawing" },
   { id: "eraser", label: "Eraser", icon: Eraser, available: true, shortcut: "E" },
-  { id: "line", label: "Line", icon: MoveRight, available: true },
-  { id: "elbow", label: "Elbow connector", icon: CornerDownRight, available: true },
-  { id: "curved", label: "Curved connector", icon: Route, available: true },
-  { id: "arrow", label: "Arrow", icon: MoveRight, available: true },
-  { id: "rectangle", label: "Rectangle", icon: RectangleHorizontal, available: true, shortcut: "R" },
-  { id: "roundedRect", label: "Rounded rectangle", icon: Square, available: true },
-  { id: "ellipse", label: "Ellipse", icon: Circle, available: true, shortcut: "O" },
-  { id: "triangle", label: "Triangle", icon: Triangle, available: true },
-  { id: "diamond", label: "Diamond", icon: Diamond, available: true },
-  { id: "shape", label: "More shapes", icon: Shapes, available: false },
+  { id: "connector", label: "Connector", icon: Route, available: true, hint: "connect two shapes" },
+  { id: "shapes", label: "Shapes", icon: Shapes, available: true, hint: "draw a shape" },
   { id: "text", label: "Text", icon: TextCursorInput, available: true, shortcut: "T" },
   { id: "sticky", label: "Sticky note", icon: StickyNote, available: false },
-  { id: "image", label: "Image", icon: Image, available: false },
+  { id: "image", label: "Image", icon: Image, available: true },
 ];
 
 export default function LeftToolPanel({ activeTool, onToolChange }) {
   return (
     <aside className="left-tool-panel" aria-label="Whiteboard tools">
-      {tools.map(({ id, label, icon: Icon, available, shortcut }) => (
+      {tools.map(({ id, label, icon: Icon, available, shortcut, hint }) => (
         <button
           key={id}
           className={`tool-button ${activeTool === id ? "tool-button--active" : ""}`}
           type="button"
-          title={available ? `${label}${shortcut ? ` (${shortcut})` : ""}` : `${label} - available in a later phase`}
+          title={available
+            ? `${label}${shortcut ? ` (${shortcut})` : ""}${hint ? ` - ${hint}` : ""}`
+            : `${label} - available in a later phase`}
           aria-label={label}
           aria-pressed={activeTool === id}
           disabled={!available}

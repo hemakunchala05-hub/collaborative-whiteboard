@@ -12,7 +12,11 @@ import {
 import verifyToken from "../src/middleware/authMiddleware.js";
 import authorizeRoles from "../src/middleware/roleMiddleware.js";
 import socketAuth from "../src/sockets/socketAuth.js";
-import { logoutUser } from "../src/services/authService.js";
+import {
+  hashPassword,
+  loginUser,
+  logoutUser,
+} from "../src/services/authService.js";
 
 function createResponse() {
   return {
@@ -220,6 +224,68 @@ test("logout increments the account token version", async () => {
     assert.deepEqual(update, { $inc: { tokenVersion: 1 } });
   } finally {
     User.findByIdAndUpdate = previousFindByIdAndUpdate;
+  }
+});
+
+test("login accepts a password matching the stored hash", async () => {
+  const previousSecret = process.env.JWT_SECRET;
+  const previousFindOne = User.findOne;
+  const secret = randomBytes(32).toString("hex");
+  const hashedPassword = await hashPassword("password123");
+  const mockUser = {
+    _id: new mongoose.Types.ObjectId(),
+    displayName: "Ada Lovelace",
+    email: "ada@example.com",
+    userType: "Registered",
+    hashed_password: hashedPassword,
+    isActive: true,
+    tokenVersion: 0,
+  };
+  process.env.JWT_SECRET = secret;
+  User.findOne = () => ({
+    select(selection) {
+      assert.equal(selection, "+hashed_password");
+      return Promise.resolve(mockUser);
+    },
+  });
+
+  try {
+    const result = await loginUser({
+      email: " ADA@EXAMPLE.COM ",
+      password: "password123",
+    });
+
+    assert.equal(typeof result.token, "string");
+    assert.equal(result.user.email, "ada@example.com");
+  } finally {
+    User.findOne = previousFindOne;
+    if (previousSecret === undefined) {
+      delete process.env.JWT_SECRET;
+    } else {
+      process.env.JWT_SECRET = previousSecret;
+    }
+  }
+});
+
+test("login rejects accounts without a stored password hash", async () => {
+  const previousFindOne = User.findOne;
+  User.findOne = () => ({
+    select() {
+      return Promise.resolve({ hashed_password: undefined });
+    },
+  });
+
+  try {
+    await assert.rejects(
+      loginUser({ email: "ada@example.com", password: "password123" }),
+      (error) => {
+        assert.equal(error.statusCode, 401);
+        assert.equal(error.code, "INVALID_CREDENTIALS");
+        return true;
+      },
+    );
+  } finally {
+    User.findOne = previousFindOne;
   }
 });
 

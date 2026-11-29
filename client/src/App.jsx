@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import InfiniteCanvas from "./components/whiteboard/InfiniteCanvas.jsx";
 import TopNavigation from "./components/layout/TopNavigation.jsx";
 import LeftToolPanel from "./components/layout/LeftToolPanel.jsx";
@@ -7,17 +7,108 @@ import ShapePropertiesToolbar from "./components/whiteboard/ShapePropertiesToolb
 import DrawingToolbar from "./components/whiteboard/DrawingToolbar.jsx";
 import TextToolbar from "./components/whiteboard/TextToolbar.jsx";
 import ConnectorToolbar from "./components/whiteboard/ConnectorToolbar.jsx";
+import EraserToolbar from "./components/whiteboard/EraserToolbar.jsx";
+import LaserPointerToolbar from "./components/whiteboard/LaserPointerToolbar.jsx";
+import ShapeToolToolbar from "./components/whiteboard/ShapeToolToolbar.jsx";
+import ImageToolbar from "./components/whiteboard/ImageToolbar.jsx";
+import ImagePropertiesToolbar from "./components/whiteboard/ImagePropertiesToolbar.jsx";
+
+function cloneObjects(sourceObjects) {
+  const selectedIds = new Set(sourceObjects.map((object) => object.id));
+  const idMap = new Map(sourceObjects.map((object) => [object.id, crypto.randomUUID()]));
+  return sourceObjects.map((object) => ({
+    ...object,
+    id: idMap.get(object.id),
+    x: (object.x ?? 0) + 24,
+    y: (object.y ?? 0) + 24,
+    ...(object.type === "connector" && {
+      sourceShapeId: selectedIds.has(object.sourceShapeId)
+        ? idMap.get(object.sourceShapeId)
+        : object.sourceShapeId,
+      targetShapeId: selectedIds.has(object.targetShapeId)
+        ? idMap.get(object.targetShapeId)
+        : object.targetShapeId,
+    }),
+  }));
+}
 
 export default function App() {
   const [tool, setTool] = useState("select");
   const [gridVisible, setGridVisible] = useState(true);
   const [view, setView] = useState({ x: 0, y: 0, scale: 1 });
-  const [objects, setObjects] = useState([]);
+  const [objects, setObjectsState] = useState([]);
+  const [history, setHistory] = useState({ past: [], future: [] });
+  const objectsRef = useRef(objects);
+  const historyRef = useRef(history);
+  const clipboardRef = useRef([]);
   const [selectedIds, setSelectedIds] = useState([]);
   const [drawingColor, setDrawingColor] = useState("#17243b");
   const [drawingSize, setDrawingSize] = useState(3);
   const [drawingOpacity, setDrawingOpacity] = useState(1);
   const [smartDrawing, setSmartDrawing] = useState(false);
+  const [eraserSize, setEraserSize] = useState(24);
+  const [laserDuration, setLaserDuration] = useState(3);
+  const [shapeType, setShapeType] = useState("rectangle");
+  const [connectorOptions, setConnectorOptions] = useState({
+    route: "straight",
+    arrowStyle: "none",
+  });
+  const [imageError, setImageError] = useState("");
+
+  const setObjects = useCallback((update) => {
+    const previous = objectsRef.current;
+    const next = typeof update === "function" ? update(previous) : update;
+    if (next === previous || (
+      next.length === previous.length &&
+      next.every((object, index) => object === previous[index])
+    )) return;
+
+    objectsRef.current = next;
+    const nextHistory = {
+      past: [...historyRef.current.past, previous].slice(-50),
+      future: [],
+    };
+    historyRef.current = nextHistory;
+    setObjectsState(next);
+    setHistory(nextHistory);
+  }, []);
+
+  const undo = useCallback(() => {
+    const { past, future } = historyRef.current;
+    if (past.length === 0) return;
+    const previous = past[past.length - 1];
+    const nextHistory = {
+      past: past.slice(0, -1),
+      future: [objectsRef.current, ...future].slice(0, 50),
+    };
+    objectsRef.current = previous;
+    historyRef.current = nextHistory;
+    setObjectsState(previous);
+    setHistory(nextHistory);
+    setSelectedIds([]);
+  }, []);
+
+  const redo = useCallback(() => {
+    const { past, future } = historyRef.current;
+    if (future.length === 0) return;
+    const next = future[0];
+    const nextHistory = {
+      past: [...past, objectsRef.current].slice(-50),
+      future: future.slice(1),
+    };
+    objectsRef.current = next;
+    historyRef.current = nextHistory;
+    setObjectsState(next);
+    setHistory(nextHistory);
+    setSelectedIds([]);
+  }, []);
+
+  const pasteObjects = useCallback((sourceObjects = clipboardRef.current) => {
+    if (sourceObjects.length === 0) return;
+    const copies = cloneObjects(sourceObjects);
+    setObjects((current) => [...current, ...copies]);
+    setSelectedIds(copies.map((object) => object.id));
+  }, [setObjects]);
 
   const centerCanvas = useCallback(() => {
     setView((current) => ({ ...current, x: 0, y: 0 }));
@@ -51,19 +142,12 @@ export default function App() {
   }, [selectedIds]);
 
   const duplicateSelected = useCallback(() => {
-    setObjects((current) => {
-      const copies = current
-        .filter((object) => selectedIds.includes(object.id))
-        .map((object) => ({
-          ...object,
-          id: crypto.randomUUID(),
-          x: object.x + 24,
-          y: object.y + 24,
-        }));
-      setSelectedIds(copies.map((object) => object.id));
-      return [...current, ...copies];
-    });
-  }, [selectedIds]);
+    const copies = cloneObjects(
+      objectsRef.current.filter((object) => selectedIds.includes(object.id)),
+    );
+    setObjects((current) => [...current, ...copies]);
+    setSelectedIds(copies.map((object) => object.id));
+  }, [selectedIds, setObjects]);
 
   const deleteSelected = useCallback(() => {
     setObjects((current) => current.filter((object) => !selectedIds.includes(object.id)));
@@ -100,13 +184,187 @@ export default function App() {
     updateSelected({ locked: shouldLock });
   }, [objects, selectedIds, updateSelected]);
 
+  const addImage = useCallback((src, width, height, source) => {
+    if (
+      width <= 0 ||
+      height <= 0 ||
+      width > 8000 ||
+      height > 8000 ||
+      width * height > 40_000_000
+    ) {
+      setImageError("Image dimensions must be at most 8,000 px per side and 40 megapixels.");
+      return;
+    }
+    const maxWidth = 260;
+    const maxHeight = 200;
+    const ratio = Math.min(1, maxWidth / width, maxHeight / height);
+    const object = {
+      id: crypto.randomUUID(),
+      type: "image",
+      src,
+      source,
+      x: (window.innerWidth / 2 - view.x) / view.scale - width * ratio / 2,
+      y: ((window.innerHeight - 64) / 2 - view.y) / view.scale - height * ratio / 2,
+      width: width * ratio,
+      height: height * ratio,
+      aspectRatio: width / height,
+      opacity: 1,
+      rotation: 0,
+      locked: false,
+    };
+    setObjects((current) => [...current, object]);
+    setSelectedIds([object.id]);
+    setTool("select");
+    setImageError("");
+  }, [setObjects, view]);
+
+  const handleImageFile = useCallback((file) => {
+    setImageError("");
+    if (!file) return;
+    const supportedTypes = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+    if (!supportedTypes.includes(file.type)) {
+      setImageError("Choose a PNG, JPEG, WebP, or GIF image.");
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setImageError("Image files must be 10 MiB or smaller.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => setImageError("Could not read the selected image.");
+    reader.onload = () => {
+      const image = new window.Image();
+      image.onerror = () => setImageError("The selected file is not a readable image.");
+      image.onload = () => addImage(String(reader.result), image.naturalWidth, image.naturalHeight, "file");
+      image.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  }, [addImage]);
+
+  const handleImageUrl = useCallback((value) => {
+    setImageError("");
+    let url;
+    try {
+      url = new URL(value);
+    } catch {
+      setImageError("Enter a valid image URL.");
+      return;
+    }
+    if (url.protocol !== "https:" || url.username || url.password) {
+      setImageError("Use an HTTPS image URL without embedded credentials.");
+      return;
+    }
+    const image = new window.Image();
+    image.onerror = () => setImageError("Could not load that image. Check the URL and host access.");
+    image.onload = () => addImage(url.href, image.naturalWidth, image.naturalHeight, "url");
+    image.src = url.href;
+  }, [addImage]);
+
+  const handleShortcuts = useCallback((event) => {
+    const target = event.target;
+    if (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target?.isContentEditable
+    ) return;
+
+    const key = event.key.toLowerCase();
+    const modifier = event.metaKey || event.ctrlKey;
+    if (modifier && key === "z") {
+      event.preventDefault();
+      if (event.shiftKey) redo();
+      else undo();
+      return;
+    }
+    if (modifier && key === "y") {
+      event.preventDefault();
+      redo();
+      return;
+    }
+    if (modifier && key === "c") {
+      clipboardRef.current = objectsRef.current.filter((object) => selectedIds.includes(object.id));
+      return;
+    }
+    if (modifier && key === "x") {
+      clipboardRef.current = objectsRef.current.filter((object) => selectedIds.includes(object.id));
+      if (clipboardRef.current.length > 0) deleteSelected();
+      event.preventDefault();
+      return;
+    }
+    if (modifier && key === "v") {
+      event.preventDefault();
+      pasteObjects();
+      return;
+    }
+    if (modifier && key === "d") {
+      event.preventDefault();
+      duplicateSelected();
+      return;
+    }
+    if ((event.key === "Delete" || event.key === "Backspace") && selectedIds.length > 0) {
+      event.preventDefault();
+      deleteSelected();
+      return;
+    }
+    if (!modifier && key === "r") {
+      setShapeType("rectangle");
+      setSelectedIds([]);
+      setTool("shapes");
+      return;
+    }
+    if (!modifier && key === "o") {
+      setShapeType("ellipse");
+      setSelectedIds([]);
+      setTool("shapes");
+      return;
+    }
+    if (!modifier && key === "e") {
+      setSelectedIds([]);
+      setTool("eraser");
+      return;
+    }
+    const toolByKey = {
+      v: "select", h: "hand", p: "pen",
+      t: "text",
+    };
+    if (!modifier && toolByKey[key]) setTool(toolByKey[key]);
+  }, [deleteSelected, duplicateSelected, pasteObjects, redo, selectedIds, undo]);
+
+  const changeTool = useCallback((nextTool) => {
+    setTool(nextTool);
+    if (["image", "connector", "shapes", "eraser", "laser"].includes(nextTool)) {
+      setSelectedIds([]);
+    }
+    if (nextTool !== "image") setImageError("");
+  }, []);
+
+  const updateConnectorOptions = useCallback((updates) => {
+    setConnectorOptions((current) => ({ ...current, ...updates }));
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener("keydown", handleShortcuts);
+    return () => window.removeEventListener("keydown", handleShortcuts);
+  }, [handleShortcuts]);
+
   return (
     <div className="workspace-shell">
-      <TopNavigation />
-      <LeftToolPanel activeTool={tool} onToolChange={setTool} />
+      <TopNavigation
+        canUndo={history.past.length > 0}
+        canRedo={history.future.length > 0}
+        onUndo={undo}
+        onRedo={redo}
+      />
+      <LeftToolPanel activeTool={tool} onToolChange={changeTool} />
       <main className="canvas-region" aria-label="Infinite whiteboard canvas">
         <InfiniteCanvas
           tool={tool}
+          onToolChange={changeTool}
+          shapeType={shapeType}
+          connectorRoute={connectorOptions.route}
+          connectorArrowStyle={connectorOptions.arrowStyle}
+          eraserSize={eraserSize}
+          laserDuration={laserDuration}
           view={view}
           onViewChange={setView}
           gridVisible={gridVisible}
@@ -120,8 +378,17 @@ export default function App() {
           drawingSize={drawingSize}
           drawingOpacity={drawingOpacity}
           smartDrawing={smartDrawing}
+          onImageError={setImageError}
         />
       </main>
+      {tool === "image" && (
+        <ImageToolbar
+          onUpload={handleImageFile}
+          onAddUrl={handleImageUrl}
+          error={imageError}
+          onClearError={() => setImageError("")}
+        />
+      )}
       {(tool === "pen" || tool === "highlighter") && (
         <DrawingToolbar
           tool={tool}
@@ -138,9 +405,42 @@ export default function App() {
           ))}
         />
       )}
+      {tool === "eraser" && (
+        <EraserToolbar size={eraserSize} onSizeChange={setEraserSize} />
+      )}
+      {tool === "laser" && (
+        <LaserPointerToolbar
+          duration={laserDuration}
+          onDurationChange={setLaserDuration}
+        />
+      )}
+      {tool === "connector" && (
+        <ConnectorToolbar
+          route={connectorOptions.route}
+          arrowStyle={connectorOptions.arrowStyle}
+          onOptionsChange={updateConnectorOptions}
+        />
+      )}
+      {tool === "shapes" && (
+        <ShapeToolToolbar
+          shapeType={shapeType}
+          onShapeTypeChange={setShapeType}
+        />
+      )}
       {selectedIds.length > 0 && (
         (() => {
           const selectedObjects = objects.filter((object) => selectedIds.includes(object.id));
+          const imageObject = selectedObjects.find((object) => object.type === "image");
+          if (imageObject) {
+            return (
+              <ImagePropertiesToolbar
+                onDuplicate={duplicateSelected}
+                onDelete={deleteSelected}
+                onBringForward={() => moveSelectedInStack("forward")}
+                onSendBackward={() => moveSelectedInStack("backward")}
+              />
+            );
+          }
           const connectorObject = selectedObjects.find((object) => object.type === "connector");
           if (connectorObject) {
             return (
@@ -166,8 +466,6 @@ export default function App() {
               onChange={updateSelected}
               onDuplicate={duplicateSelected}
               onDelete={deleteSelected}
-              onBringForward={() => moveSelectedInStack("forward")}
-              onSendBackward={() => moveSelectedInStack("backward")}
               onToggleLock={toggleLockSelected}
             />
           );

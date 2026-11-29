@@ -58,7 +58,7 @@ export default function DrawingToolbar({
         <span>Opacity</span>
         <input
           type="range"
-          min="10"
+          min="0"
           max="100"
           value={Math.round(opacity * 100)}
           aria-label="Drawing opacity"
@@ -69,6 +69,7 @@ export default function DrawingToolbar({
         type="button"
         className={`smart-drawing-toggle ${smartDrawing ? "smart-drawing-toggle--active" : ""}`}
         aria-pressed={smartDrawing}
+        title="Recognize simple shapes and arrows while drawing"
         onClick={() => onSmartDrawingChange(!smartDrawing)}
       >
         <Sparkles size={15} />

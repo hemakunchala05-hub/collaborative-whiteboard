@@ -1,8 +1,6 @@
 import {
-  BringToFront,
   Copy,
   Lock,
-  SendToBack,
   Trash2,
   Unlock,
 } from "lucide-react";
@@ -18,8 +16,6 @@ export default function ShapePropertiesToolbar({
   onChange,
   onDuplicate,
   onDelete,
-  onBringForward,
-  onSendBackward,
   onToggleLock,
 }) {
   const first = objects[0];
@@ -79,7 +75,7 @@ export default function ShapePropertiesToolbar({
         <span>Opacity</span>
         <input
           type="range"
-          min="10"
+          min="0"
           max="100"
           value={Math.round(first.opacity * 100)}
           aria-label="Opacity"
@@ -120,12 +116,6 @@ export default function ShapePropertiesToolbar({
 
       <button className="property-icon-button" type="button" title="Duplicate" aria-label="Duplicate" onClick={onDuplicate}>
         <Copy size={17} />
-      </button>
-      <button className="property-icon-button" type="button" title="Bring forward" aria-label="Bring forward" onClick={onBringForward}>
-        <BringToFront size={17} />
-      </button>
-      <button className="property-icon-button" type="button" title="Send backward" aria-label="Send backward" onClick={onSendBackward}>
-        <SendToBack size={17} />
       </button>
       <button className="property-icon-button" type="button" title={first.locked ? "Unlock" : "Lock"} aria-label={first.locked ? "Unlock" : "Lock"} onClick={onToggleLock}>
         {first.locked ? <Unlock size={17} /> : <Lock size={17} />}

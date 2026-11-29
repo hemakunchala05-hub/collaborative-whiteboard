@@ -59,6 +59,13 @@ export async function loginUser({ email, password }) {
     throw new ApiError(401, "INVALID_CREDENTIALS", "Invalid email or password");
   }
 
+  if (
+    typeof user.hashed_password !== "string" ||
+    user.hashed_password.length === 0
+  ) {
+    throw new ApiError(401, "INVALID_CREDENTIALS", "Invalid email or password");
+  }
+
   const isPasswordValid = await bcrypt.compare(password, user.hashed_password);
   if (!isPasswordValid) {
     throw new ApiError(401, "INVALID_CREDENTIALS", "Invalid email or password");
