@@ -12,6 +12,7 @@ import LaserPointerToolbar from "./components/whiteboard/LaserPointerToolbar.jsx
 import ShapeToolToolbar from "./components/whiteboard/ShapeToolToolbar.jsx";
 import ImageToolbar from "./components/whiteboard/ImageToolbar.jsx";
 import ImagePropertiesToolbar from "./components/whiteboard/ImagePropertiesToolbar.jsx";
+import { exportBoard } from "./services/boardExport.js";
 
 function cloneObjects(sourceObjects) {
   const selectedIds = new Set(sourceObjects.map((object) => object.id));
@@ -41,7 +42,10 @@ export default function App() {
   const objectsRef = useRef(objects);
   const historyRef = useRef(history);
   const clipboardRef = useRef([]);
+  const objectNodeRefs = useRef({});
   const [selectedIds, setSelectedIds] = useState([]);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportError, setExportError] = useState("");
   const [drawingColor, setDrawingColor] = useState("#17243b");
   const [drawingSize, setDrawingSize] = useState(3);
   const [drawingOpacity, setDrawingOpacity] = useState(1);
@@ -342,6 +346,21 @@ export default function App() {
     setConnectorOptions((current) => ({ ...current, ...updates }));
   }, []);
 
+  const handleExport = useCallback(async (format) => {
+    setIsExporting(true);
+    setExportError("");
+    try {
+      await exportBoard(objectsRef.current, objectNodeRefs.current, format);
+      return true;
+    } catch (error) {
+      console.error("Could not export the whiteboard.", error);
+      setExportError("Export failed. Try again or check that board images can be accessed.");
+      return false;
+    } finally {
+      setIsExporting(false);
+    }
+  }, []);
+
   useEffect(() => {
     window.addEventListener("keydown", handleShortcuts);
     return () => window.removeEventListener("keydown", handleShortcuts);
@@ -354,6 +373,9 @@ export default function App() {
         canRedo={history.future.length > 0}
         onUndo={undo}
         onRedo={redo}
+        onExport={handleExport}
+        isExporting={isExporting}
+        exportError={exportError}
       />
       <LeftToolPanel activeTool={tool} onToolChange={changeTool} />
       <main className="canvas-region" aria-label="Infinite whiteboard canvas">
@@ -379,6 +401,7 @@ export default function App() {
           drawingOpacity={drawingOpacity}
           smartDrawing={smartDrawing}
           onImageError={setImageError}
+          objectNodeRefs={objectNodeRefs}
         />
       </main>
       {tool === "image" && (

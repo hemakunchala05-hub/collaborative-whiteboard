@@ -43,7 +43,7 @@ button:focus-visible {
 
 .top-navigation {
   position: absolute;
-  z-index: 20;
+  z-index: 40;
   top: 0;
   right: 0;
   left: 0;
@@ -131,6 +131,76 @@ button:focus-visible {
   background: #edf0f6;
   color: #98a1af;
   cursor: not-allowed;
+}
+
+.export-menu {
+  position: relative;
+}
+
+.export-button {
+  height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 1px solid #e3e7ef;
+  border-radius: 9px;
+  background: #ffffff;
+  color: #43516a;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.export-button:hover {
+  background: #f7f8fb;
+}
+
+.export-menu__popover {
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 8px);
+  right: 0;
+  min-width: 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px;
+  border: 1px solid #e6eaf0;
+  border-radius: 10px;
+  background: #ffffff;
+  box-shadow: 0 8px 24px rgba(32, 48, 78, 0.12);
+}
+
+.export-menu__popover button {
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #334155;
+  text-align: left;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.export-menu__popover button:hover:not(:disabled) {
+  background: #f1f4f8;
+}
+
+.export-menu__popover button:disabled {
+  color: #98a1af;
+  cursor: not-allowed;
+}
+
+.export-menu__status,
+.export-menu__error {
+  padding: 6px 10px;
+  color: #778398;
+  font-size: 11px;
+}
+
+.export-menu__error {
+  color: #b4233b;
 }
 
 .left-tool-panel {

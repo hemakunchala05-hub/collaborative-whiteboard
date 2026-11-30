@@ -1,4 +1,6 @@
 import {
+  ChevronDown,
+  Download,
   Menu,
   MousePointer2,
   Redo2,
@@ -6,8 +8,22 @@ import {
   Play,
   Users,
 } from "lucide-react";
+import { useState } from "react";
 
-export default function TopNavigation({ canUndo, canRedo, onUndo, onRedo }) {
+export default function TopNavigation({
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
+  onExport,
+  isExporting,
+  exportError,
+}) {
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const exportFormat = async (format) => {
+    if (await onExport(format)) setExportMenuOpen(false);
+  };
+
   return (
     <header className="top-navigation">
       <div className="top-navigation__left">
@@ -32,6 +48,41 @@ export default function TopNavigation({ canUndo, canRedo, onUndo, onRedo }) {
         <button className="icon-button" type="button" aria-label="View collaborators" title="Collaboration unavailable yet" disabled>
           <Users size={18} />
         </button>
+        <div className="export-menu">
+          <button
+            className="export-button"
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={exportMenuOpen}
+            onClick={() => setExportMenuOpen((open) => !open)}
+          >
+            <Download size={16} />
+            <span>Export</span>
+            <ChevronDown size={14} />
+          </button>
+          {exportMenuOpen && (
+            <div className="export-menu__popover" role="menu" aria-label="Export board">
+              <button
+                type="button"
+                role="menuitem"
+                disabled={isExporting}
+                onClick={() => exportFormat("png")}
+              >
+                Download as PNG
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={isExporting}
+                onClick={() => exportFormat("pdf")}
+              >
+                Download as PDF
+              </button>
+              {isExporting && <span className="export-menu__status">Preparing download…</span>}
+              {exportError && <span className="export-menu__error" role="alert">{exportError}</span>}
+            </div>
+          )}
+        </div>
         <button className="icon-button" type="button" aria-label="Presentation mode" title="Presentation mode unavailable yet" disabled>
           <Play size={17} />
         </button>

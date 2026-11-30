@@ -204,6 +204,7 @@ export default function InfiniteCanvas({
   drawingOpacity,
   smartDrawing,
   onImageError,
+  objectNodeRefs,
 }) {
   const containerRef = useRef(null);
   const stageRef = useRef(null);
@@ -213,7 +214,6 @@ export default function InfiniteCanvas({
   const [draftConnector, setDraftConnector] = useState(null);
   const [laserStrokes, setLaserStrokes] = useState([]);
   const [editingId, setEditingId] = useState(null);
-  const nodeRefs = useRef({});
   const transformerRef = useRef(null);
   const eraserActiveRef = useRef(false);
   const lastEraserPointRef = useRef(null);
@@ -243,7 +243,7 @@ export default function InfiniteCanvas({
     const transformer = transformerRef.current;
     if (!transformer) return;
     const nodes = selectedIds
-      .map((id) => nodeRefs.current[id])
+      .map((id) => objectNodeRefs.current[id])
       .filter(Boolean);
     transformer.nodes(nodes);
     transformer.getLayer()?.batchDraw();
@@ -837,7 +837,7 @@ export default function InfiniteCanvas({
                   key={object.id}
                   object={object}
                   tool={tool}
-                  nodeRefs={nodeRefs}
+                  nodeRefs={objectNodeRefs}
                   selectObject={selectObject}
                   updateObject={updateObject}
                   onImageError={onImageError}
@@ -851,6 +851,10 @@ export default function InfiniteCanvas({
               return (
                 <Line
                   key={object.id}
+                  ref={(node) => {
+                    if (node) objectNodeRefs.current[object.id] = node;
+                    else delete objectNodeRefs.current[object.id];
+                  }}
                   points={points}
                   stroke={isSelected ? "#5368cf" : object.stroke}
                   strokeWidth={object.strokeWidth}
@@ -874,8 +878,8 @@ export default function InfiniteCanvas({
                 <Group
                   key={object.id}
                   ref={(node) => {
-                    if (node) nodeRefs.current[object.id] = node;
-                    else delete nodeRefs.current[object.id];
+                    if (node) objectNodeRefs.current[object.id] = node;
+                    else delete objectNodeRefs.current[object.id];
                   }}
                   x={object.x}
                   y={object.y}
@@ -942,6 +946,10 @@ export default function InfiniteCanvas({
               return (
                 <Line
                   key={object.id}
+                  ref={(node) => {
+                    if (node) objectNodeRefs.current[object.id] = node;
+                    else delete objectNodeRefs.current[object.id];
+                  }}
                   points={object.points}
                   stroke={object.stroke}
                   strokeWidth={object.strokeWidth}
@@ -959,8 +967,8 @@ export default function InfiniteCanvas({
               <Group
                 key={object.id}
                 ref={(node) => {
-                  if (node) nodeRefs.current[object.id] = node;
-                  else delete nodeRefs.current[object.id];
+                  if (node) objectNodeRefs.current[object.id] = node;
+                  else delete objectNodeRefs.current[object.id];
                 }}
                 x={object.x}
                 y={object.y}

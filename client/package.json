@@ -10,6 +10,7 @@
     "test": "node --test"
   },
   "dependencies": {
+    "jspdf": "^4.2.1",
     "konva": "^10.11.0",
     "lucide-react": "^1.84.0",
     "react": "^19.3.1",
