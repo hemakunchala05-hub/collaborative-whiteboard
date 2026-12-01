@@ -7,6 +7,8 @@ import {
   getRoomMembers,
   joinRoomForUser,
   leaveRoomForUser,
+  renameRoomForHost,
+  rejectRoomRequest as rejectRoomRequestForHost,
   setMemberDrawPermission,
 } from "../services/roomService.js";
 import { getUserSocketRoom } from "../sockets/index.js";
@@ -14,8 +16,25 @@ import ApiError from "../utils/ApiError.js";
 
 export async function createRoom(req, res, next) {
   try {
-    const room = await createRoomForUser(req.userId);
+    const room = await createRoomForUser(req.userId, req.body.roomName);
+    const io = req.app.get("io");
+    io?.in(getUserSocketRoom(req.userId)).socketsJoin(room.roomId);
     return res.status(201).json({ room });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+export async function renameRoom(req, res, next) {
+  try {
+    const room = await renameRoomForHost(
+      req.params.roomId,
+      req.userId,
+      req.body.roomName,
+    );
+    const io = req.app.get("io");
+    io?.to(room.roomId).emit("room:renamed", room);
+    return res.status(200).json({ room });
   } catch (error) {
     return next(error);
   }
@@ -34,7 +53,7 @@ export async function joinRoom(req, res, next) {
 
     const room = await joinRoomForUser(req.userId, req.body.roomCode);
     if (room.membershipStatus === "waiting") {
-      io.to(room.roomId).emit("room:request", {
+      io.to(getUserSocketRoom(room.hostId)).emit("room:request", {
         roomId: room.roomId,
         user: {
           id: req.user.id,
@@ -84,6 +103,37 @@ export async function approveRoomRequest(req, res, next) {
     });
 
     return res.status(200).json({ room: approval });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+export async function rejectRoomRequest(req, res, next) {
+  try {
+    const io = req.app.get("io");
+    if (!io) {
+      throw new ApiError(
+        503,
+        "SOCKET_NOT_CONFIGURED",
+        "Live room service is not configured",
+      );
+    }
+
+    const rejection = await rejectRoomRequestForHost(
+      req.params.roomId,
+      req.userId,
+      req.params.userId,
+    );
+    io.to(getUserSocketRoom(rejection.userId)).emit("room:rejected", {
+      roomId: rejection.roomId,
+      userId: rejection.userId,
+    });
+    io.to(rejection.roomId).emit("room:members:updated", {
+      roomId: rejection.roomId,
+      rejectedUserId: rejection.userId,
+    });
+
+    return res.status(200).json({ room: rejection });
   } catch (error) {
     return next(error);
   }
@@ -195,7 +245,10 @@ export async function endRoom(req, res, next) {
     const result = await endRoomForUser(req.params.roomId, req.userId);
     for (const userId of result.userIds) {
       const userRoom = getUserSocketRoom(userId);
-      io.to(userRoom).emit("room:ended", { roomId: result.roomId });
+      io.to(userRoom).emit("room:ended", {
+        roomId: result.roomId,
+        boardCopied: result.archivedUserIds.includes(userId),
+      });
     }
     io.in(result.roomId).socketsLeave(result.roomId);
 

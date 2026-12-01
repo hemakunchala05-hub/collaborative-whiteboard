@@ -203,6 +203,9 @@ export default function InfiniteCanvas({
   drawingSize,
   drawingOpacity,
   smartDrawing,
+  remoteLaserStrokes = [],
+  onLaserUpdate,
+  onLaserEnd,
   onImageError,
   objectNodeRefs,
 }) {
@@ -217,6 +220,7 @@ export default function InfiniteCanvas({
   const transformerRef = useRef(null);
   const eraserActiveRef = useRef(false);
   const lastEraserPointRef = useRef(null);
+  const lastLaserEmitAtRef = useRef(0);
   const laserTimeoutsRef = useRef(new Map());
 
   useEffect(() => () => {
@@ -437,6 +441,7 @@ export default function InfiniteCanvas({
 
     if (tool === "pen" || tool === "highlighter" || tool === "laser") {
       const isLaser = tool === "laser";
+      lastLaserEmitAtRef.current = 0;
       setDraftStroke({
         id: crypto.randomUUID(),
         type: isLaser ? "laser" : tool === "highlighter" ? "highlighter" : "stroke",
@@ -516,10 +521,18 @@ export default function InfiniteCanvas({
     if (draftStroke) {
       const point = getWorldPoint(event);
       if (!point) return;
-      setDraftStroke((current) => ({
-        ...current,
-        points: [...current.points, point.x, point.y],
-      }));
+      const nextStroke = {
+        ...draftStroke,
+        points: [...draftStroke.points, point.x, point.y],
+      };
+      setDraftStroke(nextStroke);
+      if (
+        nextStroke.type === "laser" &&
+        performance.now() - lastLaserEmitAtRef.current >= 50
+      ) {
+        lastLaserEmitAtRef.current = performance.now();
+        onLaserUpdate?.(nextStroke);
+      }
       return;
     }
 
@@ -599,6 +612,8 @@ export default function InfiniteCanvas({
     if (draftStroke) {
       if (draftStroke.type === "laser") {
         const laserStroke = { ...draftStroke };
+        onLaserUpdate?.(laserStroke);
+        onLaserEnd?.(laserStroke.id, laserDuration * 1000);
         setLaserStrokes((current) => [...current, laserStroke]);
         const timeout = window.setTimeout(() => {
           setLaserStrokes((current) =>
@@ -615,7 +630,12 @@ export default function InfiniteCanvas({
       for (let index = 0; index < draftStroke.points.length; index += 2) {
         pairs.push({ x: draftStroke.points[index], y: draftStroke.points[index + 1] });
       }
-      const stroke = { ...draftStroke };
+      const stroke = {
+        ...draftStroke,
+        points: draftStroke.points.length === 2
+          ? [...draftStroke.points, ...draftStroke.points]
+          : draftStroke.points,
+      };
       const recognized = smartDrawing && pairs.length >= 5
         ? recognizeStroke(pairs)
         : null;
@@ -1000,6 +1020,7 @@ export default function InfiniteCanvas({
               </Group>
             );
           })}
+          {remoteLaserStrokes.map((stroke) => renderLaserStroke(stroke, stroke.key))}
           {laserStrokes.map((stroke) => renderLaserStroke(stroke, stroke.id))}
           {draftStroke && (
             draftStroke.type === "laser"

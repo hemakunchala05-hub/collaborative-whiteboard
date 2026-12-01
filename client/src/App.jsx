@@ -12,7 +12,26 @@ import LaserPointerToolbar from "./components/whiteboard/LaserPointerToolbar.jsx
 import ShapeToolToolbar from "./components/whiteboard/ShapeToolToolbar.jsx";
 import ImageToolbar from "./components/whiteboard/ImageToolbar.jsx";
 import ImagePropertiesToolbar from "./components/whiteboard/ImagePropertiesToolbar.jsx";
-import { exportBoard } from "./services/boardExport.js";
+import { createBoardThumbnail, exportBoard } from "./services/boardExport.js";
+import {
+  acceptRoomRequest,
+  getPendingRequests,
+  getPersonalBoard,
+  rejectRoomRequest,
+  getRoomBoard,
+  savePersonalBoard,
+  saveRoomBoard,
+} from "./services/authService.js";
+import { getSocket } from "./services/socketService.js";
+import RoomRequestsDialog from "./components/room/RoomRequestsDialog.jsx";
+import { mergeBoardObjects } from "./services/boardSync.js";
+
+function describeError(error) {
+  const details = error.details
+    ?.map(({ field, message }) => `${field || "request"}: ${message}`)
+    .join("; ");
+  return details ? `${error.message}: ${details}` : error.message;
+}
 
 function cloneObjects(sourceObjects) {
   const selectedIds = new Set(sourceObjects.map((object) => object.id));
@@ -33,7 +52,21 @@ function cloneObjects(sourceObjects) {
   }));
 }
 
-export default function App() {
+export default function App({
+  token,
+  room,
+  personalBoard,
+  onBack,
+  onRoomUpdate,
+  onPersonalBoardUpdate,
+  onRename,
+  onEndRoom,
+  onLeaveRoom,
+}) {
+  const boardId = room?.roomId ?? personalBoard?.boardId;
+  const roomId = room?.roomId;
+  const isPersonalBoard = Boolean(personalBoard);
+  const boardName = room?.roomName ?? personalBoard?.boardName;
   const [tool, setTool] = useState("select");
   const [gridVisible, setGridVisible] = useState(true);
   const [view, setView] = useState({ x: 0, y: 0, scale: 1 });
@@ -58,6 +91,449 @@ export default function App() {
     arrowStyle: "none",
   });
   const [imageError, setImageError] = useState("");
+  const [boardReady, setBoardReady] = useState(!boardId);
+  const [boardLoadError, setBoardLoadError] = useState("");
+  const [isLeaving, setIsLeaving] = useState(false);
+  const [saveState, setSaveState] = useState(boardId ? "loading" : undefined);
+  const [saveError, setSaveError] = useState("");
+  const [saveCycle, setSaveCycle] = useState(0);
+  const [roomRequests, setRoomRequests] = useState([]);
+  const [roomRequestsOpen, setRoomRequestsOpen] = useState(false);
+  const [roomRequestsLoading, setRoomRequestsLoading] = useState(false);
+  const [roomRequestsError, setRoomRequestsError] = useState("");
+  const [processingRequest, setProcessingRequest] = useState(null);
+  const [remoteLaserStrokes, setRemoteLaserStrokes] = useState([]);
+  const boardVersionRef = useRef(0);
+  const lastSavedSnapshotRef = useRef("[]");
+  const laserTimeoutsRef = useRef(new Map());
+  const saveInProgressRef = useRef(false);
+  const savePromiseRef = useRef(Promise.resolve());
+  const queuedSaveRef = useRef(false);
+  const boardConflictRef = useRef(false);
+  const leavingRef = useRef(false);
+
+  const loadRoomRequests = useCallback(async () => {
+    if (!roomId || room?.role !== "host" || room.status !== "active") return;
+    setRoomRequestsLoading(true);
+    setRoomRequestsError("");
+    try {
+      const result = await getPendingRequests(token, roomId);
+      setRoomRequests((current) => {
+        const requestsByUserId = new Map(
+          result.requests.map((request) => [request.userId, request]),
+        );
+        current.forEach((request) => requestsByUserId.set(request.userId, request));
+        return [...requestsByUserId.values()];
+      });
+    } catch (error) {
+      setRoomRequestsError(error.message);
+    } finally {
+      setRoomRequestsLoading(false);
+    }
+  }, [room?.role, room?.status, roomId, token]);
+
+  useEffect(() => {
+    if (!roomId || room?.role !== "host" || room.status !== "active") return undefined;
+    const socket = getSocket();
+    const handleRoomRequest = ({ roomId: requestedRoomId, user }) => {
+      if (requestedRoomId !== roomId || !user?.id) return;
+      setRoomRequests((current) => (
+        current.some((request) => request.userId === user.id)
+          ? current
+          : [...current, {
+              userId: user.id,
+              displayName: user.displayName ?? "Room member",
+            }]
+      ));
+      setRoomRequestsError("");
+    };
+
+    socket.on("room:request", handleRoomRequest);
+    void loadRoomRequests();
+    return () => socket.off("room:request", handleRoomRequest);
+  }, [loadRoomRequests, room?.role, room?.status, roomId]);
+
+  const handleRoomRequestAction = useCallback(async (request, action) => {
+    if (!roomId) return;
+    setProcessingRequest({ userId: request.userId, action });
+    setRoomRequestsError("");
+    try {
+      if (action === "allow") {
+        await acceptRoomRequest(token, roomId, request.userId);
+      } else {
+        await rejectRoomRequest(token, roomId, request.userId);
+      }
+      setRoomRequests((current) => current.filter((item) => item.userId !== request.userId));
+    } catch (error) {
+      setRoomRequestsError(error.message);
+    } finally {
+      setProcessingRequest(null);
+    }
+  }, [roomId, token]);
+
+  const sendRoomLaserUpdate = useCallback((stroke) => {
+    if (
+      !roomId ||
+      room?.status !== "active" ||
+      (room.role !== "host" && !room.canDraw)
+    ) return;
+    getSocket().volatile.emit("room:laser:update", {
+      roomId,
+      stroke: { id: stroke.id, points: stroke.points },
+    });
+  }, [room?.canDraw, room?.role, room?.status, roomId]);
+
+  const finishRoomLaser = useCallback((strokeId, durationMs) => {
+    if (
+      !roomId ||
+      room?.status !== "active" ||
+      (room.role !== "host" && !room.canDraw)
+    ) return;
+    getSocket().emit("room:laser:end", { roomId, strokeId, durationMs });
+  }, [room?.canDraw, room?.role, room?.status, roomId]);
+
+  const applyRemoteRoomBoard = useCallback((serverBoard) => {
+    const remoteObjects = serverBoard.objects ?? [];
+    const previousSnapshot = JSON.parse(lastSavedSnapshotRef.current);
+    const localObjects = objectsRef.current;
+    const hasLocalChanges =
+      JSON.stringify(localObjects) !== lastSavedSnapshotRef.current;
+    const mergedObjects = hasLocalChanges
+      ? mergeBoardObjects(previousSnapshot, localObjects, remoteObjects)
+      : remoteObjects;
+
+    boardVersionRef.current = serverBoard.version;
+    lastSavedSnapshotRef.current = JSON.stringify(remoteObjects);
+    boardConflictRef.current = false;
+    objectsRef.current = mergedObjects;
+    historyRef.current = { past: [], future: [] };
+    setObjectsState(mergedObjects);
+    setHistory(historyRef.current);
+    setSaveError("");
+    setSaveState(
+      JSON.stringify(mergedObjects) === JSON.stringify(remoteObjects)
+        ? "saved"
+        : "saving",
+    );
+    if (JSON.stringify(mergedObjects) !== JSON.stringify(remoteObjects)) {
+      setSaveCycle((current) => current + 1);
+    }
+    onRoomUpdate?.({
+      thumbnail: serverBoard.thumbnail,
+      updatedAt: serverBoard.updatedAt,
+    });
+  }, [onRoomUpdate]);
+
+  useEffect(() => {
+    if (!roomId || room?.status !== "active") return undefined;
+    const socket = getSocket();
+    const handleRoomBoardUpdate = ({ roomId: updatedRoomId, board }) => {
+      if (
+        updatedRoomId !== roomId ||
+        !board ||
+        saveInProgressRef.current ||
+        board.version <= boardVersionRef.current
+      ) {
+        return;
+      }
+      applyRemoteRoomBoard(board);
+    };
+
+    socket.on("room:board:updated", handleRoomBoardUpdate);
+    return () => socket.off("room:board:updated", handleRoomBoardUpdate);
+  }, [applyRemoteRoomBoard, room?.status, roomId]);
+
+  useEffect(() => {
+    setRemoteLaserStrokes([]);
+    if (!roomId || room?.status !== "active") return undefined;
+    const socket = getSocket();
+    const clearTimer = (key) => {
+      const timeout = laserTimeoutsRef.current.get(key);
+      if (timeout) window.clearTimeout(timeout);
+      laserTimeoutsRef.current.delete(key);
+    };
+    const removeStroke = (key) => {
+      clearTimer(key);
+      setRemoteLaserStrokes((current) => current.filter((stroke) => stroke.key !== key));
+    };
+    const handleLaserUpdate = ({ roomId: eventRoomId, userId, stroke }) => {
+      if (
+        eventRoomId !== roomId ||
+        !userId ||
+        !stroke?.id ||
+        !Array.isArray(stroke.points)
+      ) return;
+      const key = `${userId}:${stroke.id}`;
+      setRemoteLaserStrokes((current) => [
+        ...current.filter((item) => item.key !== key),
+        { ...stroke, key },
+      ]);
+      clearTimer(key);
+      laserTimeoutsRef.current.set(key, window.setTimeout(
+        () => removeStroke(key),
+        1500,
+      ));
+    };
+    const handleLaserEnd = ({ roomId: eventRoomId, userId, strokeId, durationMs }) => {
+      if (eventRoomId !== roomId || !userId || !strokeId) return;
+      const key = `${userId}:${strokeId}`;
+      clearTimer(key);
+      if (!Number.isFinite(durationMs) || durationMs <= 0) {
+        removeStroke(key);
+        return;
+      }
+      laserTimeoutsRef.current.set(key, window.setTimeout(
+        () => removeStroke(key),
+        durationMs,
+      ));
+    };
+
+    socket.on("room:laser:update", handleLaserUpdate);
+    socket.on("room:laser:end", handleLaserEnd);
+    return () => {
+      socket.off("room:laser:update", handleLaserUpdate);
+      socket.off("room:laser:end", handleLaserEnd);
+      laserTimeoutsRef.current.forEach((timeout) => window.clearTimeout(timeout));
+      laserTimeoutsRef.current.clear();
+    };
+  }, [room?.status, roomId]);
+
+  const loadBoard = useCallback(async () => {
+    if (!boardId || !token) return;
+    setBoardReady(false);
+    setBoardLoadError("");
+    setSaveState("loading");
+    try {
+      const result = isPersonalBoard
+        ? await getPersonalBoard(token, boardId)
+        : await getRoomBoard(token, boardId);
+      const loadedObjects = result.board.objects ?? [];
+      objectsRef.current = loadedObjects;
+      historyRef.current = { past: [], future: [] };
+      setObjectsState(loadedObjects);
+      setHistory(historyRef.current);
+      setSelectedIds([]);
+      setView({ x: 0, y: 0, scale: 1 });
+      boardVersionRef.current = result.board.version ?? 0;
+      lastSavedSnapshotRef.current = JSON.stringify(loadedObjects);
+      boardConflictRef.current = false;
+      setSaveError("");
+      setSaveState("saved");
+      setBoardReady(true);
+      if (isPersonalBoard) {
+        onPersonalBoardUpdate?.({
+          thumbnail: result.board.thumbnail,
+          updatedAt: result.board.updatedAt,
+        });
+      } else {
+        onRoomUpdate?.({
+          ...result.room,
+          thumbnail: result.board.thumbnail,
+          updatedAt: result.board.updatedAt,
+        });
+      }
+    } catch (error) {
+      setBoardLoadError(error.message);
+      setSaveError(error.message);
+      setSaveState("error");
+    }
+  }, [boardId, isPersonalBoard, onPersonalBoardUpdate, onRoomUpdate, token]);
+
+  useEffect(() => {
+    if (boardId) void loadBoard();
+  }, [boardId, loadBoard]);
+
+  const persistSnapshot = useCallback(async (snapshot) => {
+    setSaveState("saving");
+    setSaveError("");
+    let pendingSnapshot = snapshot;
+    let baselineSnapshot = JSON.parse(lastSavedSnapshotRef.current);
+    let expectedVersion = boardVersionRef.current;
+
+    try {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const serializedSnapshot = JSON.stringify(pendingSnapshot);
+        try {
+          const thumbnail = createBoardThumbnail(pendingSnapshot, objectNodeRefs.current);
+          const result = isPersonalBoard
+            ? await savePersonalBoard(
+                token,
+                boardId,
+                pendingSnapshot,
+                thumbnail,
+                expectedVersion,
+              )
+            : await saveRoomBoard(
+                token,
+                boardId,
+                pendingSnapshot,
+                thumbnail,
+                expectedVersion,
+              );
+          boardVersionRef.current = result.board.version;
+          lastSavedSnapshotRef.current = serializedSnapshot;
+          const updates = {
+            thumbnail: result.board.thumbnail,
+            updatedAt: result.board.updatedAt,
+          };
+          if (isPersonalBoard) onPersonalBoardUpdate?.(updates);
+          else onRoomUpdate?.(updates);
+          return true;
+        } catch (error) {
+          if (isPersonalBoard || error.status !== 409 || attempt === 2) throw error;
+
+          const latest = await getRoomBoard(token, boardId);
+          const remoteObjects = latest.board.objects ?? [];
+          const remoteSnapshot = JSON.stringify(remoteObjects);
+          pendingSnapshot = mergeBoardObjects(
+            baselineSnapshot,
+            objectsRef.current,
+            remoteObjects,
+          );
+          baselineSnapshot = remoteObjects;
+          expectedVersion = latest.board.version;
+          boardVersionRef.current = latest.board.version;
+          lastSavedSnapshotRef.current = remoteSnapshot;
+          objectsRef.current = pendingSnapshot;
+          setObjectsState(pendingSnapshot);
+          historyRef.current = { past: [], future: [] };
+          setHistory(historyRef.current);
+          boardConflictRef.current = false;
+          onRoomUpdate?.({
+            thumbnail: latest.board.thumbnail,
+            updatedAt: latest.board.updatedAt,
+          });
+          if (JSON.stringify(pendingSnapshot) === remoteSnapshot) {
+            setSaveState("saved");
+            return true;
+          }
+        }
+      }
+    } catch (error) {
+      if (error.status === 409) {
+        boardConflictRef.current = true;
+        setSaveState("conflict");
+      } else {
+        setSaveState("error");
+      }
+      setSaveError(describeError(error));
+      throw error;
+    }
+  }, [boardId, isPersonalBoard, onPersonalBoardUpdate, onRoomUpdate, token]);
+
+  useEffect(() => {
+    if (!boardId || !token || !boardReady || boardConflictRef.current) return undefined;
+    const snapshot = objects;
+    const serializedSnapshot = JSON.stringify(snapshot);
+    if (serializedSnapshot === lastSavedSnapshotRef.current) return undefined;
+
+    const timer = window.setTimeout(async () => {
+      if (saveInProgressRef.current) {
+        queuedSaveRef.current = true;
+        return;
+      }
+
+      saveInProgressRef.current = true;
+      const savePromise = persistSnapshot(snapshot);
+      savePromiseRef.current = savePromise;
+      try {
+        await savePromise;
+        if (JSON.stringify(objectsRef.current) === serializedSnapshot) {
+          setSaveState("saved");
+        } else {
+          queuedSaveRef.current = true;
+        }
+      } catch {
+        return;
+      } finally {
+        saveInProgressRef.current = false;
+        if (queuedSaveRef.current && !boardConflictRef.current) {
+          queuedSaveRef.current = false;
+          setSaveCycle((current) => current + 1);
+        }
+      }
+    }, 800);
+
+    return () => window.clearTimeout(timer);
+  }, [boardId, boardReady, objects, persistSnapshot, saveCycle]);
+
+  const flushBoardChanges = useCallback(async () => {
+    if (saveInProgressRef.current) {
+      try {
+        await savePromiseRef.current;
+      } catch {
+        // A failed autosave is retried below unless it was a version conflict.
+      }
+    }
+
+    if (boardConflictRef.current) {
+      throw new Error("Reload this board before leaving because another edit was saved.");
+    }
+
+    const latestSnapshot = objectsRef.current;
+    if (JSON.stringify(latestSnapshot) !== lastSavedSnapshotRef.current) {
+      saveInProgressRef.current = true;
+      const savePromise = persistSnapshot(latestSnapshot);
+      savePromiseRef.current = savePromise;
+      try {
+        await savePromise;
+      } finally {
+        saveInProgressRef.current = false;
+      }
+    }
+  }, [persistSnapshot]);
+
+  const handleBack = useCallback(async () => {
+    if (!onBack || leavingRef.current) return;
+    if (!boardId || !token) {
+      onBack();
+      return;
+    }
+
+    leavingRef.current = true;
+    setIsLeaving(true);
+    try {
+      await flushBoardChanges();
+      onBack();
+    } catch (error) {
+      setSaveError(describeError(error));
+      leavingRef.current = false;
+      setIsLeaving(false);
+    }
+  }, [boardId, flushBoardChanges, onBack, token]);
+
+  const handleEndRoom = useCallback(async () => {
+    if (!onEndRoom || leavingRef.current) return;
+    leavingRef.current = true;
+    setIsLeaving(true);
+    try {
+      await flushBoardChanges();
+      await onEndRoom();
+    } catch (error) {
+      setSaveError(describeError(error));
+      throw error;
+    } finally {
+      leavingRef.current = false;
+      setIsLeaving(false);
+    }
+  }, [flushBoardChanges, onEndRoom]);
+
+  const handleLeaveRoom = useCallback(async () => {
+    if (!onLeaveRoom || leavingRef.current) return;
+    leavingRef.current = true;
+    setIsLeaving(true);
+    try {
+      await flushBoardChanges();
+      await onLeaveRoom();
+      onBack?.();
+    } catch (error) {
+      setSaveError(describeError(error));
+      throw error;
+    } finally {
+      leavingRef.current = false;
+      setIsLeaving(false);
+    }
+  }, [flushBoardChanges, onBack, onLeaveRoom]);
 
   const setObjects = useCallback((update) => {
     const previous = objectsRef.current;
@@ -265,6 +741,7 @@ export default function App() {
   }, [addImage]);
 
   const handleShortcuts = useCallback((event) => {
+    if (room?.status === "active" && !room.canDraw) return;
     const target = event.target;
     if (
       target instanceof HTMLInputElement ||
@@ -332,7 +809,7 @@ export default function App() {
       t: "text",
     };
     if (!modifier && toolByKey[key]) setTool(toolByKey[key]);
-  }, [deleteSelected, duplicateSelected, pasteObjects, redo, selectedIds, undo]);
+  }, [deleteSelected, duplicateSelected, pasteObjects, redo, room?.canDraw, room?.status, selectedIds, undo]);
 
   const changeTool = useCallback((nextTool) => {
     setTool(nextTool);
@@ -367,16 +844,64 @@ export default function App() {
   }, [handleShortcuts]);
 
   return (
-    <div className="workspace-shell">
+    <div className={`workspace-shell ${room?.status === "active" && !room.canDraw ? "workspace-shell--readonly" : ""}`}>
       <TopNavigation
-        canUndo={history.past.length > 0}
-        canRedo={history.future.length > 0}
+        boardName={boardName}
+        canRename={room?.role === "host"}
+        onRename={onRename}
+        onBack={handleBack}
+        onEndRoom={handleEndRoom}
+        onLeaveRoom={handleLeaveRoom}
+        canLeaveRoom={
+          room?.role !== "host" &&
+          room?.membershipStatus !== "left" &&
+          room?.status === "active"
+        }
+        roomCode={room?.roomCode}
+        isHost={room?.role === "host"}
+        showShare={Boolean(room)}
+        roomIsActive={room?.status === "active"}
+        readOnly={room?.status === "active" && !room.canDraw}
+        saveState={saveState}
+        saveError={saveError}
+        onRetrySave={() => setSaveCycle((current) => current + 1)}
+        onReloadBoard={loadBoard}
+        canUndo={history.past.length > 0 && !(room?.status === "active" && !room.canDraw)}
+        canRedo={history.future.length > 0 && !(room?.status === "active" && !room.canDraw)}
         onUndo={undo}
         onRedo={redo}
         onExport={handleExport}
         isExporting={isExporting}
         exportError={exportError}
       />
+      {room?.role === "host" && room.status === "active" && (
+        <RoomRequestsDialog
+          roomName={room.roomName}
+          requests={roomRequests}
+          open={roomRequestsOpen}
+          error={roomRequestsError}
+          loading={roomRequestsLoading}
+          processingRequest={processingRequest}
+          onToggle={() => setRoomRequestsOpen((open) => !open)}
+          onAllow={(request) => void handleRoomRequestAction(request, "allow")}
+          onReject={(request) => void handleRoomRequestAction(request, "reject")}
+        />
+      )}
+      {(room || personalBoard) && (!boardReady || boardLoadError || isLeaving) && (
+        <div className="board-loading-overlay" role="status">
+          {isLeaving ? (
+            <p>Saving board changes…</p>
+          ) : boardLoadError ? (
+            <>
+              <p>Could not load this board: {boardLoadError}</p>
+              <button type="button" onClick={loadBoard}>Try again</button>
+              <button type="button" onClick={handleBack}>Back to boards</button>
+            </>
+          ) : (
+            <p>Loading saved board…</p>
+          )}
+        </div>
+      )}
       <LeftToolPanel activeTool={tool} onToolChange={changeTool} />
       <main className="canvas-region" aria-label="Infinite whiteboard canvas">
         <InfiniteCanvas
@@ -400,6 +925,9 @@ export default function App() {
           drawingSize={drawingSize}
           drawingOpacity={drawingOpacity}
           smartDrawing={smartDrawing}
+          remoteLaserStrokes={remoteLaserStrokes}
+          onLaserUpdate={sendRoomLaserUpdate}
+          onLaserEnd={finishRoomLaser}
           onImageError={setImageError}
           objectNodeRefs={objectNodeRefs}
         />

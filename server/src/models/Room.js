@@ -25,6 +25,11 @@ const memberSchema = new Schema(
       default: false,
       required: true,
     },
+    microphoneLocked: {
+      type: Boolean,
+      default: false,
+      required: true,
+    },
     joinedAt: {
       type: Date,
       default: Date.now,
@@ -53,6 +58,7 @@ export const roomSchema = new Schema(
       type: String,
       required: true,
       trim: true,
+      maxlength: 80,
     },
     hostId: {
       type: Schema.Types.ObjectId,

@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
 import mongoose from "mongoose";
+import Board from "../models/Board.js";
+import PersonalBoard from "../models/PersonalBoard.js";
 import Room from "../models/Room.js";
 import ApiError from "../utils/ApiError.js";
 
@@ -56,12 +58,12 @@ function requireHost(room, hostId, action) {
   }
 }
 
-export async function createRoomForUser(userId) {
+export async function createRoomForUser(userId, roomName) {
   const hostId = new mongoose.Types.ObjectId(userId);
   const roomCode = generateRoomCode();
   const room = await Room.create({
     roomCode,
-    roomName: `Whiteboard ${roomCode}`,
+    roomName: roomName?.trim() || `Whiteboard ${roomCode}`,
     hostId,
     members: [
       {
@@ -77,6 +79,24 @@ export async function createRoomForUser(userId) {
   });
 
   return toRoomResponse(room, userId);
+}
+
+export async function renameRoomForHost(roomId, hostId, roomName) {
+  if (!mongoose.isValidObjectId(roomId)) {
+    throw new ApiError(400, "INVALID_ROOM_ID", "Invalid room ID");
+  }
+  if (typeof roomName !== "string" || roomName.trim().length === 0 || roomName.trim().length > 80) {
+    throw new ApiError(400, "INVALID_ROOM_NAME", "Room name must be between 1 and 80 characters");
+  }
+
+  const room = await Room.findById(roomId);
+  if (!room) {
+    throw new ApiError(404, "ROOM_NOT_FOUND", "Room not found");
+  }
+  requireHost(room, hostId, "rename the room");
+  room.roomName = roomName.trim();
+  await room.save();
+  return { roomId: room._id.toString(), roomName: room.roomName };
 }
 
 export async function joinRoomForUser(userId, roomCode) {
@@ -199,6 +219,40 @@ export async function acceptRoomRequest(roomId, hostId, participantId) {
   };
 }
 
+export async function rejectRoomRequest(roomId, hostId, participantId) {
+  if (!mongoose.isValidObjectId(participantId)) {
+    throw new ApiError(400, "INVALID_REQUEST", "Invalid user ID");
+  }
+
+  const room = await findActiveRoom(roomId);
+  requireHost(room, hostId, "reject requests");
+
+  const participant = room.members.find(
+    (member) =>
+      idString(member.userId) === participantId &&
+      member.membershipStatus === "waiting",
+  );
+  const pendingRequest = room.pendingRequests.find(
+    (request) => idString(request.userId) === participantId,
+  );
+  if (!pendingRequest || !participant) {
+    throw new ApiError(404, "REQUEST_NOT_FOUND", "Pending request not found");
+  }
+
+  participant.membershipStatus = "left";
+  participant.connectionStatus = "offline";
+  room.pendingRequests = room.pendingRequests.filter(
+    (request) => idString(request.userId) !== participantId,
+  );
+  await room.save();
+
+  return {
+    roomId: room._id.toString(),
+    userId: participantId,
+    membershipStatus: "rejected",
+  };
+}
+
 export async function getRoomMembers(roomId, userId) {
   if (!mongoose.isValidObjectId(roomId)) {
     throw new ApiError(400, "INVALID_ROOM_ID", "Invalid room ID");
@@ -229,6 +283,7 @@ export async function getRoomMembers(roomId, userId) {
         displayName: member.userId.displayName ?? "Room member",
         role: member.role,
         canDraw: memberCanDraw(member),
+        microphoneLocked: member.microphoneLocked === true,
         isPresenter: room.presenterId.toString() === memberId,
       };
     })
@@ -343,9 +398,33 @@ export async function endRoomForUser(roomId, hostId) {
   const room = await findActiveRoom(roomId);
   requireHost(room, hostId, "end the meeting");
 
+  const board = await Board.findOne({ roomId: room._id }).lean();
+  const retainedMembers = room.members.filter((member) =>
+    ["accepted", "left"].includes(member.membershipStatus),
+  );
+  for (const member of retainedMembers) {
+    await PersonalBoard.findOneAndUpdate(
+      {
+        ownerId: member.userId,
+        archivedFromRoomId: room._id,
+      },
+      {
+        $setOnInsert: {
+          ownerId: member.userId,
+          archivedFromRoomId: room._id,
+          boardName: room.roomName,
+          objects: board?.objects ?? [],
+          thumbnail: board?.thumbnail ?? null,
+          version: 0,
+        },
+      },
+      { upsert: true, new: true, runValidators: true },
+    );
+  }
+
   const userIds = new Set(
     room.members
-      .filter((member) => ["accepted", "waiting"].includes(member.membershipStatus))
+      .filter((member) => ["accepted", "left", "waiting"].includes(member.membershipStatus))
       .map((member) => idString(member.userId))
       .filter(Boolean),
   );
@@ -354,18 +433,16 @@ export async function endRoomForUser(roomId, hostId) {
     if (userId) userIds.add(userId);
   }
 
-  room.status = "ended";
-  room.endedAt = new Date();
-  room.pendingRequests = [];
-  for (const member of room.members) {
-    member.connectionStatus = "offline";
-  }
-  await room.save();
+  await Board.deleteOne({ roomId: room._id });
+  await Room.deleteOne({ _id: room._id });
 
   return {
     roomId: room._id.toString(),
     userIds: Array.from(userIds),
-    status: room.status,
+    archivedUserIds: retainedMembers
+      .map((member) => idString(member.userId))
+      .filter(Boolean),
+    status: "ended",
   };
 }
 

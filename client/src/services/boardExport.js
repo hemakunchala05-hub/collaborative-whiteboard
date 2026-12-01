@@ -102,3 +102,56 @@ export async function exportBoard(objects, objectNodes, format) {
     host.remove();
   }
 }
+
+export function createBoardThumbnail(objects, objectNodes) {
+  const nodes = objects
+    .map((object) => ({ object, node: objectNodes[object.id] }))
+    .filter(({ object, node }) => (
+      node && !(object.type === "image" && object.source === "url")
+    ));
+  const bounds = getExportBounds(nodes.map(({ node }) => node));
+  const host = document.createElement("div");
+  host.style.position = "fixed";
+  host.style.left = "-20000px";
+  host.style.top = "0";
+  document.body.append(host);
+
+  let stage;
+  try {
+    const pixelRatio = Math.min(1, 320 / bounds.width, 180 / bounds.height);
+    stage = new Konva.Stage({
+      container: host,
+      width: Math.max(1, Math.ceil(bounds.width * pixelRatio)),
+      height: Math.max(1, Math.ceil(bounds.height * pixelRatio)),
+    });
+    const layer = new Konva.Layer({
+      x: -bounds.x * pixelRatio,
+      y: -bounds.y * pixelRatio,
+      scaleX: pixelRatio,
+      scaleY: pixelRatio,
+    });
+    stage.add(layer);
+    layer.add(new Konva.Rect({
+      x: bounds.x,
+      y: bounds.y,
+      width: Math.ceil(bounds.width),
+      height: Math.ceil(bounds.height),
+      fill: "#ffffff",
+      listening: false,
+    }));
+    nodes.forEach(({ object, node }) => {
+      const clone = node.clone({ listening: false });
+      if (object.type === "connector") clone.stroke(object.stroke);
+      layer.add(clone);
+    });
+    layer.draw();
+
+    return stage.toDataURL({
+      mimeType: "image/jpeg",
+      quality: 0.72,
+    });
+  } finally {
+    stage?.destroy();
+    host.remove();
+  }
+}

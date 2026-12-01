@@ -24,6 +24,9 @@ service layer.
   Supported element types are `freehand`, `rectangle`, `circle`, `line`, `text`,
   and `eraser`. Freehand and eraser paths use flattened coordinate pairs;
   rectangle, circle, and line use `x`, `y`, `width`, and `height`.
+- **personalboards** — private standalone boards owned by a user. Each document
+  stores its required name, current canvas objects, thumbnail, version, and
+  timestamps; it has no room membership or session lifecycle.
 - **boardevents** — replay events with room, optional board and required actor
   references, event type, payload, per-room sequence number, and timestamp. The unique
   `{ roomId, sequenceNumber }` index protects event ordering.
@@ -33,6 +36,8 @@ service layer.
 - `users.expiresAt` has a TTL index with `expireAfterSeconds: 0`.
 - `rooms.roomCode` is unique; `rooms.hostId` is indexed.
 - `boards.roomId` is unique.
+- `personalboards.ownerId` and `personalboards.updatedAt` are indexed for owner
+  history queries.
 - `boardevents` has a unique `{ roomId, sequenceNumber }` index and a
   `{ roomId, timestamp }` index for replay queries.
 - Unique indexes are enforced by MongoDB only after index creation. Ensure

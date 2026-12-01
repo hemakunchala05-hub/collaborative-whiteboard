@@ -109,6 +109,19 @@ export const boardSchema = new Schema(
       required: true,
       unique: true,
     },
+    objects: {
+      type: [Schema.Types.Mixed],
+      default: [],
+    },
+    thumbnail: {
+      type: String,
+      default: null,
+    },
+    lastEditedBy: {
+      type: Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
     elements: {
       type: [drawingElementSchema],
       default: [],

@@ -2,6 +2,75 @@ import mongoose from "mongoose";
 import Room from "../models/Room.js";
 import ApiError from "../utils/ApiError.js";
 
+export function normalizeLaserStroke(stroke) {
+  if (
+    !stroke ||
+    typeof stroke.id !== "string" ||
+    stroke.id.length === 0 ||
+    stroke.id.length > 100 ||
+    !Array.isArray(stroke.points) ||
+    stroke.points.length < 2 ||
+    stroke.points.length > 2000 ||
+    stroke.points.length % 2 !== 0 ||
+    !stroke.points.every((point) => (
+      Number.isFinite(point) && Math.abs(point) <= 10_000_000
+    ))
+  ) return null;
+
+  return {
+    id: stroke.id,
+    type: "laser",
+    points: stroke.points,
+    strokeWidth: 3,
+    opacity: 1,
+    tension: 0.45,
+  };
+}
+
+export async function canSendRoomLaser(socket, roomId) {
+  socket.data ??= {};
+  socket.data.laserRoomAccess ??= new Map();
+  const cached = socket.data.laserRoomAccess.get(roomId);
+  if (cached?.expiresAt > Date.now()) {
+    return cached.promise ?? cached.allowed;
+  }
+
+  const userId = socket.data.user.id;
+  const pendingAccess = Room.findOne({
+    _id: roomId,
+    status: "active",
+    members: {
+      $elemMatch: {
+        userId,
+        membershipStatus: "accepted",
+      },
+    },
+  })
+    .select("hostId members.userId members.canDraw members.membershipStatus")
+    .lean()
+    .then((room) => {
+      const member = room?.members.find((candidate) =>
+        candidate.userId.toString() === userId,
+      );
+      return Boolean(
+        member &&
+        member.membershipStatus === "accepted" &&
+        (room.hostId.toString() === userId || member.canDraw),
+      );
+    });
+
+  socket.data.laserRoomAccess.set(roomId, {
+    expiresAt: Date.now() + 1000,
+    promise: pendingAccess,
+  });
+  const allowed = await pendingAccess;
+  socket.data.laserRoomAccess.set(roomId, {
+    expiresAt: Date.now() + 1000,
+    allowed,
+  });
+  return allowed;
+}
+
 export function getUserSocketRoom(userId) {
   return `user:${userId}`;
 }
@@ -90,6 +159,57 @@ export default function registerSocketHandlers(io) {
           error: "Unable to join the live room",
         });
       }
+    });
+
+    socket.on("room:laser:update", async (payload) => {
+      if (!mongoose.isValidObjectId(payload?.roomId)) return;
+      const roomId = new mongoose.Types.ObjectId(payload.roomId).toString();
+      const stroke = normalizeLaserStroke(payload.stroke);
+      if (!stroke || !socket.rooms.has(roomId)) return;
+
+      const now = Date.now();
+      if (now - (socket.data.lastLaserUpdateAt ?? 0) < 50) return;
+      socket.data.lastLaserUpdateAt = now;
+      try {
+        if (!await canSendRoomLaser(socket, roomId)) return;
+      } catch (error) {
+        console.error("Laser room authorization failed:", error);
+        return;
+      }
+
+      io.to(roomId).except(socket.id).emit("room:laser:update", {
+        roomId,
+        userId: socket.data.user.id,
+        stroke,
+      });
+    });
+
+    socket.on("room:laser:end", async (payload) => {
+      if (
+        !mongoose.isValidObjectId(payload?.roomId) ||
+        typeof payload.strokeId !== "string" ||
+        payload.strokeId.length === 0 ||
+        payload.strokeId.length > 100
+      ) return;
+      const roomId = new mongoose.Types.ObjectId(payload.roomId).toString();
+      if (!socket.rooms.has(roomId)) return;
+
+      try {
+        if (!await canSendRoomLaser(socket, roomId)) return;
+      } catch (error) {
+        console.error("Laser room authorization failed:", error);
+        return;
+      }
+
+      const durationMs = Number.isFinite(payload.durationMs)
+        ? Math.max(0, Math.min(10_000, Math.round(payload.durationMs)))
+        : 0;
+      io.to(roomId).except(socket.id).emit("room:laser:end", {
+        roomId,
+        userId: socket.data.user.id,
+        strokeId: payload.strokeId,
+        durationMs,
+      });
     });
 
     socket.on("ping", (message) => {
