@@ -642,6 +642,7 @@ export default function Root() {
     return (
       <Whiteboard
         token={session.token}
+        currentUserId={session.user.id}
         room={currentRoom}
         onBack={() => setCurrentRoom(null)}
         onRoomUpdate={updateCurrentRoom}

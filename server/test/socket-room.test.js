@@ -3,7 +3,9 @@ import test from "node:test";
 import mongoose from "mongoose";
 import Room from "../src/models/Room.js";
 import registerSocketHandlers, {
+  broadcastRoomParticipants,
   canSendRoomLaser,
+  getConnectedRoomUserIds,
   joinAcceptedSocketRooms,
   joinAuthenticatedSocketRoom,
   normalizeLaserStroke,
@@ -131,6 +133,49 @@ test("socket rejects malformed room IDs", async () => {
       return true;
     },
   );
+});
+
+test("room participant presence reports unique authenticated socket users", async () => {
+  const roomId = new mongoose.Types.ObjectId().toString();
+  const firstUserId = new mongoose.Types.ObjectId().toString();
+  const secondUserId = new mongoose.Types.ObjectId().toString();
+  const emitted = [];
+  const io = {
+    in(id) {
+      assert.equal(id, roomId);
+      return {
+        async fetchSockets() {
+          return [
+            { data: { user: { id: firstUserId } } },
+            { data: { user: { id: firstUserId } } },
+            { data: { user: { id: secondUserId } } },
+            { data: {} },
+          ];
+        },
+      };
+    },
+    to(id) {
+      assert.equal(id, roomId);
+      return {
+        emit(event, payload) {
+          emitted.push({ event, payload });
+        },
+      };
+    },
+  };
+
+  assert.deepEqual(await getConnectedRoomUserIds(io, roomId), [
+    firstUserId,
+    secondUserId,
+  ]);
+  assert.deepEqual(await broadcastRoomParticipants(io, roomId), [
+    firstUserId,
+    secondUserId,
+  ]);
+  assert.deepEqual(emitted, [{
+    event: "room:participants:updated",
+    payload: { roomId, userIds: [firstUserId, secondUserId] },
+  }]);
 });
 
 test("laser payloads are normalized and reject malformed paths", () => {

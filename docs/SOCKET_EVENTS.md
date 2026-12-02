@@ -30,6 +30,21 @@ Both response events include the room and participant IDs:
 }
 ```
 
+`room:participants:updated` is emitted to the room whenever authenticated
+Socket.IO room presence changes. It contains unique user IDs for the accepted
+members with at least one connected socket in the room. The members API also
+includes an `isConnected` value based on this socket presence.
+
+```json
+{
+  "roomId": "room-id",
+  "userIds": ["connected-user-id"]
+}
+```
+
+`room:members:updated` indicates that member permissions, microphone locks,
+or presenter assignment changed; clients should refresh the members list.
+
 Every successful room-board save broadcasts the latest snapshot to that room
 as `room:board:updated`:
 

@@ -31,7 +31,7 @@ variables or commit real credentials.
 The `microphoneLocked` field is included in the room members response and
 `voice:microphone-lock-updated` is emitted to the Socket.IO room.
 
-## Client module
+## Client behavior
 
 `client/src/services/voiceService.js` exports functions to request a room token,
 connect/disconnect a LiveKit `Room`, attach remote audio, and control the local
@@ -40,5 +40,13 @@ call `setVoiceMicrophoneEnabled(room, true, microphoneLocked)` from an explicit
 user action; browsers do not allow the host to activate another user's physical
 microphone remotely. A host lock blocks publishing until the host clears it.
 
-The voice service remains a foundation only; the app currently has no voice
-controls for joining or managing audio.
+The active room's People popover shows Socket.IO presence, draw permission,
+microphone state, and the presenter badge. Host controls can grant/revoke
+drawing, lock/unlock another member's microphone, and assign the presenter.
+Accepted members connect to LiveKit while viewing an active room, but their
+microphone remains off until they explicitly enable it from their own People
+row. The host can lock a member at any time; their local microphone is then
+muted and cannot be re-enabled until unlocked.
+
+LiveKit active-speaker events drive the speaking indicator. Socket.IO
+remains responsible for member/presence updates and does not carry audio.

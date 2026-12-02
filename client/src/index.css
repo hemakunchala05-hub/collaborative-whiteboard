@@ -1526,11 +1526,19 @@ button:focus-visible {
   cursor: wait;
 }
 
-.room-requests-widget {
+.room-floating-widgets {
   position: absolute;
   z-index: 70;
   top: 74px;
   right: 16px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.room-requests-widget,
+.room-participants-widget {
+  position: relative;
 }
 
 .room-requests-trigger {
@@ -1703,6 +1711,185 @@ button:focus-visible {
   border-radius: 9px;
   background: #fff6f6;
   box-shadow: 0 5px 16px rgba(32, 48, 78, 0.12);
+}
+
+.room-participants-popover {
+  position: absolute;
+  top: calc(100% + 9px);
+  right: 0;
+  width: min(390px, calc(100vw - 32px));
+  max-height: min(480px, calc(100vh - 135px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 15px;
+  border: 1px solid #e5eaf1;
+  border-radius: 12px;
+  background: #ffffff;
+  box-shadow: 0 12px 32px rgba(23, 36, 59, 0.18);
+}
+
+.room-participants-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 340px;
+  overflow-y: auto;
+  margin: 12px -4px 0 0;
+  padding: 0 4px 0 0;
+  list-style: none;
+}
+
+.room-participant {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 9px 7px;
+  border: 1px solid #edf0f5;
+  border-radius: 10px;
+  color: #43516a;
+}
+
+.room-participant--speaking {
+  border-color: #b7ead0;
+  background: #f5fcf8;
+}
+
+.room-participant__avatar {
+  display: grid;
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  place-items: center;
+  border-radius: 50%;
+  background: #edf0ff;
+  color: #5368cf;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.room-participant__identity {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.room-participant__name {
+  overflow: hidden;
+  color: #29364d;
+  font-size: 12px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.room-participant__badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  color: #7d899b;
+  font-size: 10px;
+}
+
+.room-participant__connection,
+.room-participant__presenter-badge,
+.room-participant__mic-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.room-participant__connection > span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #a4adbb;
+}
+
+.room-participant__connection.is-online > span {
+  background: #2da66a;
+}
+
+.room-participant__presenter-badge {
+  color: #9a6a13;
+}
+
+.room-participant__mic-status {
+  color: #68758a;
+}
+
+.room-participant__speaking-status {
+  color: #16834e;
+  font-weight: 750;
+}
+
+.room-participant__actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 3px;
+}
+
+.room-participant__action {
+  display: grid;
+  width: 29px;
+  height: 29px;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: #f3f5f9;
+  color: #68758a;
+  cursor: pointer;
+}
+
+.room-participant__action:hover:not(:disabled),
+.room-participant__action.is-enabled {
+  border-color: #dce2ff;
+  background: #f0f2ff;
+  color: #465bc2;
+}
+
+.room-participant__action.is-locked {
+  border-color: #f1d4d8;
+  background: #fff7f7;
+  color: #a42d3d;
+}
+
+.room-participant__action:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.room-participants-voice-error,
+.room-participants-voice-state {
+  margin: 10px 0 0;
+  padding: 8px 9px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.room-participants-voice-error {
+  background: #fff8e9;
+  color: #80621f;
+}
+
+.room-participants-voice-state {
+  background: #f3f5f9;
+  color: #68758a;
+}
+
+.voice-audio-container {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 @media (max-width: 640px) {

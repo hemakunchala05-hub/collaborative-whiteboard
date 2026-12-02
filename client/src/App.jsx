@@ -15,15 +15,19 @@ import ImagePropertiesToolbar from "./components/whiteboard/ImagePropertiesToolb
 import { createBoardThumbnail, exportBoard } from "./services/boardExport.js";
 import {
   acceptRoomRequest,
+  assignPresenter,
   getPendingRequests,
   getPersonalBoard,
+  getRoomMembers,
   rejectRoomRequest,
   getRoomBoard,
   savePersonalBoard,
   saveRoomBoard,
+  setMemberDrawPermission,
 } from "./services/authService.js";
 import { getSocket } from "./services/socketService.js";
 import RoomRequestsDialog from "./components/room/RoomRequestsDialog.jsx";
+import RoomParticipantsPopover from "./components/room/RoomParticipantsPopover.jsx";
 import { mergeBoardObjects } from "./services/boardSync.js";
 
 function describeError(error) {
@@ -54,6 +58,7 @@ function cloneObjects(sourceObjects) {
 
 export default function App({
   token,
+  currentUserId,
   room,
   personalBoard,
   onBack,
@@ -98,14 +103,24 @@ export default function App({
   const [saveError, setSaveError] = useState("");
   const [saveCycle, setSaveCycle] = useState(0);
   const [roomRequests, setRoomRequests] = useState([]);
-  const [roomRequestsOpen, setRoomRequestsOpen] = useState(false);
+  const [activeRoomPopover, setActiveRoomPopover] = useState(null);
   const [roomRequestsLoading, setRoomRequestsLoading] = useState(false);
   const [roomRequestsError, setRoomRequestsError] = useState("");
   const [processingRequest, setProcessingRequest] = useState(null);
+  const [roomMembers, setRoomMembers] = useState([]);
+  const [roomMembersLoading, setRoomMembersLoading] = useState(false);
+  const [roomMembersError, setRoomMembersError] = useState("");
+  const [roomMemberAction, setRoomMemberAction] = useState(null);
+  const [voiceState, setVoiceState] = useState("disconnected");
+  const [voiceError, setVoiceError] = useState("");
+  const [voiceMicrophones, setVoiceMicrophones] = useState({});
+  const [speakingUserIds, setSpeakingUserIds] = useState([]);
   const [remoteLaserStrokes, setRemoteLaserStrokes] = useState([]);
   const boardVersionRef = useRef(0);
   const lastSavedSnapshotRef = useRef("[]");
   const laserTimeoutsRef = useRef(new Map());
+  const voiceRoomRef = useRef(null);
+  const voiceAudioContainerRef = useRef(null);
   const saveInProgressRef = useRef(false);
   const savePromiseRef = useRef(Promise.resolve());
   const queuedSaveRef = useRef(false);
@@ -170,6 +185,228 @@ export default function App({
       setProcessingRequest(null);
     }
   }, [roomId, token]);
+
+  const refreshRoomMembers = useCallback(async () => {
+    if (!roomId || room?.status !== "active") return;
+    setRoomMembersLoading(true);
+    setRoomMembersError("");
+    try {
+      const result = await getRoomMembers(token, roomId);
+      setRoomMembers(result.members);
+      const currentMember = result.members.find(
+        (member) => member.userId === currentUserId,
+      );
+      if (currentMember) {
+        onRoomUpdate?.({
+          canDraw: currentMember.canDraw,
+          isPresenter: currentMember.isPresenter,
+        });
+      }
+    } catch (error) {
+      setRoomMembersError(error.message);
+    } finally {
+      setRoomMembersLoading(false);
+    }
+  }, [currentUserId, onRoomUpdate, room?.status, roomId, token]);
+
+  const updateVoiceState = useCallback((liveKitRoom) => {
+    if (!liveKitRoom) return;
+    const participants = [
+      liveKitRoom.localParticipant,
+      ...liveKitRoom.remoteParticipants.values(),
+    ];
+    setVoiceMicrophones(Object.fromEntries(
+      participants.map((participant) => [
+        participant.identity,
+        participant.isMicrophoneEnabled,
+      ]),
+    ));
+    setSpeakingUserIds(
+      liveKitRoom.activeSpeakers.map((participant) => participant.identity),
+    );
+    setVoiceState("connected");
+  }, []);
+
+  useEffect(() => {
+    if (!roomId || room?.status !== "active") {
+      setRoomMembers([]);
+      return undefined;
+    }
+
+    const socket = getSocket();
+    const handleMembersUpdated = ({ roomId: updatedRoomId }) => {
+      if (updatedRoomId === roomId) void refreshRoomMembers();
+    };
+    const handleParticipantsUpdated = ({ roomId: updatedRoomId, userIds }) => {
+      if (updatedRoomId !== roomId || !Array.isArray(userIds)) return;
+      const connectedUserIds = new Set(userIds);
+      setRoomMembers((current) => current.map((member) => ({
+        ...member,
+        isConnected: connectedUserIds.has(member.userId),
+      })));
+    };
+    const handleMicrophoneLockUpdated = (microphoneLock) => {
+      if (microphoneLock.roomId !== roomId) return;
+      setRoomMembers((current) => current.map((member) => (
+        member.userId === microphoneLock.userId
+          ? { ...member, microphoneLocked: microphoneLock.microphoneLocked }
+          : member
+      )));
+      if (
+        microphoneLock.userId === currentUserId &&
+        microphoneLock.microphoneLocked &&
+        voiceRoomRef.current?.localParticipant.isMicrophoneEnabled
+      ) {
+        void import("./services/voiceService.js")
+          .then(({ setVoiceMicrophoneEnabled }) => (
+            setVoiceMicrophoneEnabled(voiceRoomRef.current, false, true)
+          ))
+          .then(() => updateVoiceState(voiceRoomRef.current))
+          .catch((error) => setVoiceError(error.message));
+      }
+    };
+
+    socket.on("room:members:updated", handleMembersUpdated);
+    socket.on("room:participants:updated", handleParticipantsUpdated);
+    socket.on("voice:microphone-lock-updated", handleMicrophoneLockUpdated);
+    void refreshRoomMembers();
+    return () => {
+      socket.off("room:members:updated", handleMembersUpdated);
+      socket.off("room:participants:updated", handleParticipantsUpdated);
+      socket.off("voice:microphone-lock-updated", handleMicrophoneLockUpdated);
+    };
+  }, [currentUserId, refreshRoomMembers, room?.status, roomId, updateVoiceState]);
+
+  useEffect(() => {
+    if (!roomId || room?.status !== "active") return undefined;
+    let cancelled = false;
+    let connectedRoom;
+    let detachAudio;
+    let events = [];
+    let RoomEvent;
+    const update = () => updateVoiceState(connectedRoom);
+    const handleVoiceDisconnected = () => {
+      if (voiceRoomRef.current === connectedRoom) voiceRoomRef.current = null;
+      setVoiceState("disconnected");
+      setVoiceMicrophones({});
+      setSpeakingUserIds([]);
+    };
+
+    setVoiceState("connecting");
+    setVoiceError("");
+    void (async () => {
+      try {
+        const [liveKitClient, voiceService] = await Promise.all([
+          import("livekit-client"),
+          import("./services/voiceService.js"),
+        ]);
+        if (cancelled) return;
+        ({ RoomEvent } = liveKitClient);
+        events = [
+          RoomEvent.ActiveSpeakersChanged,
+          RoomEvent.ParticipantConnected,
+          RoomEvent.ParticipantDisconnected,
+          RoomEvent.TrackMuted,
+          RoomEvent.TrackUnmuted,
+          RoomEvent.LocalTrackPublished,
+          RoomEvent.LocalTrackUnpublished,
+          RoomEvent.Reconnected,
+        ];
+        const { serverUrl, token: voiceToken } =
+          await voiceService.requestVoiceToken(token, roomId);
+        if (cancelled) {
+          return;
+        }
+        const liveKitRoom = await voiceService.connectVoiceRoom(serverUrl, voiceToken);
+        if (cancelled) {
+          void liveKitRoom.disconnect();
+          return;
+        }
+        connectedRoom = liveKitRoom;
+        voiceRoomRef.current = liveKitRoom;
+        detachAudio = voiceService.attachRemoteAudio(
+          liveKitRoom,
+          voiceAudioContainerRef.current,
+        );
+        for (const event of events) liveKitRoom.on(event, update);
+        liveKitRoom.on(RoomEvent.Disconnected, handleVoiceDisconnected);
+        update();
+      } catch (error) {
+        if (!cancelled) {
+          setVoiceState("error");
+          setVoiceError(error.message);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (connectedRoom) {
+        for (const event of events) connectedRoom.off(event, update);
+        if (RoomEvent) {
+          connectedRoom.off(RoomEvent.Disconnected, handleVoiceDisconnected);
+        }
+        detachAudio?.();
+        if (voiceRoomRef.current === connectedRoom) voiceRoomRef.current = null;
+        void connectedRoom.disconnect();
+      }
+      setVoiceState("disconnected");
+      setVoiceMicrophones({});
+      setSpeakingUserIds([]);
+    };
+  }, [room?.status, roomId, token, updateVoiceState]);
+
+  const handleRoomMemberAction = useCallback(async (member, action) => {
+    if (!roomId || room?.role !== "host") return;
+    setRoomMemberAction({ userId: member.userId, action });
+    setRoomMembersError("");
+    try {
+      if (action === "drawing") {
+        await setMemberDrawPermission(token, roomId, member.userId, !member.canDraw);
+      } else if (action === "microphone") {
+        const { setVoiceMicrophoneLock } = await import("./services/voiceService.js");
+        await setVoiceMicrophoneLock(
+          token,
+          roomId,
+          member.userId,
+          !member.microphoneLocked,
+        );
+      } else if (action === "presenter") {
+        await assignPresenter(
+          token,
+          roomId,
+          member.isPresenter ? room.hostId : member.userId,
+        );
+      }
+      await refreshRoomMembers();
+    } catch (error) {
+      setRoomMembersError(error.message);
+    } finally {
+      setRoomMemberAction(null);
+    }
+  }, [refreshRoomMembers, room?.hostId, room?.role, roomId, token]);
+
+  const handleOwnMicrophoneToggle = useCallback(async () => {
+    const liveKitRoom = voiceRoomRef.current;
+    if (!liveKitRoom) {
+      setVoiceError("Voice connection is not ready.");
+      return;
+    }
+    const ownMember = roomMembers.find((member) => member.userId === currentUserId);
+    const enabled = Boolean(voiceMicrophones[currentUserId]);
+    try {
+      const { setVoiceMicrophoneEnabled } = await import("./services/voiceService.js");
+      await setVoiceMicrophoneEnabled(
+        liveKitRoom,
+        !enabled,
+        ownMember?.microphoneLocked === true,
+      );
+      updateVoiceState(liveKitRoom);
+      setVoiceError("");
+    } catch (error) {
+      setVoiceError(error.message);
+    }
+  }, [currentUserId, roomMembers, updateVoiceState, voiceMicrophones]);
 
   const sendRoomLaserUpdate = useCallback((stroke) => {
     if (
@@ -874,19 +1111,49 @@ export default function App({
         isExporting={isExporting}
         exportError={exportError}
       />
-      {room?.role === "host" && room.status === "active" && (
-        <RoomRequestsDialog
-          roomName={room.roomName}
-          requests={roomRequests}
-          open={roomRequestsOpen}
-          error={roomRequestsError}
-          loading={roomRequestsLoading}
-          processingRequest={processingRequest}
-          onToggle={() => setRoomRequestsOpen((open) => !open)}
-          onAllow={(request) => void handleRoomRequestAction(request, "allow")}
-          onReject={(request) => void handleRoomRequestAction(request, "reject")}
-        />
+      {room?.status === "active" && room.membershipStatus !== "left" && (
+        <div className="room-floating-widgets">
+          {room.role === "host" && (
+            <RoomRequestsDialog
+              roomName={room.roomName}
+              requests={roomRequests}
+              open={activeRoomPopover === "requests"}
+              error={roomRequestsError}
+              loading={roomRequestsLoading}
+              processingRequest={processingRequest}
+              onToggle={() => setActiveRoomPopover((current) => (
+                current === "requests" ? null : "requests"
+              ))}
+              onAllow={(request) => void handleRoomRequestAction(request, "allow")}
+              onReject={(request) => void handleRoomRequestAction(request, "reject")}
+            />
+          )}
+          <RoomParticipantsPopover
+            roomName={room.roomName}
+            members={roomMembers.map((member) => ({
+              ...member,
+              isMicrophoneEnabled: voiceMicrophones[member.userId] ?? null,
+              isSpeaking: speakingUserIds.includes(member.userId),
+            }))}
+            currentUserId={currentUserId}
+            isHost={room.role === "host"}
+            open={activeRoomPopover === "participants"}
+            loading={roomMembersLoading}
+            error={roomMembersError}
+            voiceState={voiceState}
+            voiceError={voiceError}
+            actionBusy={roomMemberAction}
+            onToggle={() => setActiveRoomPopover((current) => (
+              current === "participants" ? null : "participants"
+            ))}
+            onToggleDrawing={(member) => void handleRoomMemberAction(member, "drawing")}
+            onToggleMicrophoneLock={(member) => void handleRoomMemberAction(member, "microphone")}
+            onTogglePresenter={(member) => void handleRoomMemberAction(member, "presenter")}
+            onToggleOwnMicrophone={() => void handleOwnMicrophoneToggle()}
+          />
+        </div>
       )}
+      <div className="voice-audio-container" ref={voiceAudioContainerRef} aria-hidden="true" />
       {(room || personalBoard) && (!boardReady || boardLoadError || isLeaving) && (
         <div className="board-loading-overlay" role="status">
           {isLeaving ? (

@@ -11,14 +11,19 @@ import {
   rejectRoomRequest as rejectRoomRequestForHost,
   setMemberDrawPermission,
 } from "../services/roomService.js";
-import { getUserSocketRoom } from "../sockets/index.js";
+import {
+  broadcastRoomParticipants,
+  getConnectedRoomUserIds,
+  getUserSocketRoom,
+} from "../sockets/index.js";
 import ApiError from "../utils/ApiError.js";
 
 export async function createRoom(req, res, next) {
   try {
     const room = await createRoomForUser(req.userId, req.body.roomName);
     const io = req.app.get("io");
-    io?.in(getUserSocketRoom(req.userId)).socketsJoin(room.roomId);
+    if (io) await io.in(getUserSocketRoom(req.userId)).socketsJoin(room.roomId);
+    if (io) await broadcastRoomParticipants(io, room.roomId);
     return res.status(201).json({ room });
   } catch (error) {
     return next(error);
@@ -93,7 +98,8 @@ export async function approveRoomRequest(req, res, next) {
       req.params.userId,
     );
     const userRoom = getUserSocketRoom(approval.userId);
-    io.in(userRoom).socketsJoin(approval.roomId);
+    await io.in(userRoom).socketsJoin(approval.roomId);
+    await broadcastRoomParticipants(io, approval.roomId);
     io.to(approval.roomId).emit("room:members:updated", {
       roomId: approval.roomId,
     });
@@ -141,8 +147,18 @@ export async function rejectRoomRequest(req, res, next) {
 
 export async function listRoomMembers(req, res, next) {
   try {
-    const members = await getRoomMembers(req.params.roomId, req.userId);
-    return res.status(200).json({ members });
+    const roomId = req.params.roomId;
+    const members = await getRoomMembers(roomId, req.userId);
+    const io = req.app.get("io");
+    const connectedUserIds = new Set(
+      io ? await getConnectedRoomUserIds(io, roomId) : [],
+    );
+    return res.status(200).json({
+      members: members.map((member) => ({
+        ...member,
+        isConnected: connectedUserIds.has(member.userId),
+      })),
+    });
   } catch (error) {
     return next(error);
   }
@@ -223,7 +239,8 @@ export async function leaveRoom(req, res, next) {
       roomId: result.roomId,
       userId: result.userId,
     });
-    io.in(userRoom).socketsLeave(result.roomId);
+    await io.in(userRoom).socketsLeave(result.roomId);
+    await broadcastRoomParticipants(io, result.roomId);
 
     return res.status(200).json({ room: result });
   } catch (error) {

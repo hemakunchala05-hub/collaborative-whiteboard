@@ -75,6 +75,21 @@ export function getUserSocketRoom(userId) {
   return `user:${userId}`;
 }
 
+export async function getConnectedRoomUserIds(io, roomId) {
+  const sockets = await io.in(roomId).fetchSockets();
+  return [...new Set(
+    sockets
+      .map((socket) => socket.data?.user?.id)
+      .filter((userId) => typeof userId === "string"),
+  )];
+}
+
+export async function broadcastRoomParticipants(io, roomId) {
+  const userIds = await getConnectedRoomUserIds(io, roomId);
+  io.to(roomId).emit("room:participants:updated", { roomId, userIds });
+  return userIds;
+}
+
 export async function joinAuthenticatedSocketRoom(socket, roomId) {
   if (!mongoose.isValidObjectId(roomId)) {
     throw new ApiError(400, "INVALID_ROOM_ID", "Invalid room ID");
@@ -116,9 +131,9 @@ export async function joinAcceptedSocketRooms(socket) {
     .select("_id")
     .lean();
 
-  await Promise.all(
-    rooms.map((room) => socket.join(room._id.toString())),
-  );
+  const roomIds = rooms.map((room) => room._id.toString());
+  await Promise.all(roomIds.map((roomId) => socket.join(roomId)));
+  return roomIds;
 }
 
 export default function registerSocketHandlers(io) {
@@ -126,12 +141,16 @@ export default function registerSocketHandlers(io) {
     console.log(`Connected: ${socket.id}`);
     socket.join(getUserSocketRoom(socket.data.user.id));
     socket.emit("connection:ready", { socketId: socket.id });
-    joinAcceptedSocketRooms(socket).catch((error) => {
-      console.error("Socket room synchronization failed:", error);
-      socket.emit("room:sync:error", {
-        error: "Unable to synchronize your approved rooms",
+    joinAcceptedSocketRooms(socket)
+      .then((roomIds) => Promise.all(
+        roomIds.map((roomId) => broadcastRoomParticipants(io, roomId)),
+      ))
+      .catch((error) => {
+        console.error("Socket room synchronization failed:", error);
+        socket.emit("room:sync:error", {
+          error: "Unable to synchronize your approved rooms",
+        });
       });
-    });
 
     socket.on("room:join", async (payload, acknowledge) => {
       if (typeof acknowledge !== "function") return;
@@ -141,6 +160,7 @@ export default function registerSocketHandlers(io) {
           socket,
           payload?.roomId,
         );
+        await broadcastRoomParticipants(io, result.roomId);
         acknowledge({ ok: true, ...result });
       } catch (error) {
         if (error instanceof ApiError) {
@@ -216,8 +236,21 @@ export default function registerSocketHandlers(io) {
       socket.emit("pong", message);
     });
 
+    socket.on("disconnecting", () => {
+      socket.data.disconnectingRoomIds = [...socket.rooms].filter(
+        (roomId) => mongoose.isValidObjectId(roomId),
+      );
+    });
+
     socket.on("disconnect", (reason) => {
       console.log(`Disconnected: ${socket.id} (${reason})`);
+      for (const roomId of socket.data.disconnectingRoomIds ?? []) {
+        setTimeout(() => {
+          broadcastRoomParticipants(io, roomId).catch((error) => {
+            console.error(`Room participant presence update failed for ${roomId}:`, error);
+          });
+        }, 0);
+      }
     });
   });
 }

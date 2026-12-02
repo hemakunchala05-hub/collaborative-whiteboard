@@ -3,6 +3,7 @@ import test from "node:test";
 import mongoose from "mongoose";
 import {
   createRoom as createRoomController,
+  listRoomMembers as listRoomMembersController,
   joinRoom,
   rejectRoomRequest as rejectRoomRequestController,
 } from "../src/controllers/roomController.js";
@@ -62,14 +63,30 @@ test("room creation joins the host's authenticated sockets to live updates", asy
   const userId = new mongoose.Types.ObjectId().toString();
   const roomId = new mongoose.Types.ObjectId();
   let joinedRoom;
+  let participantEvent;
   let responseStatus;
   Room.create = async (values) => ({ _id: roomId, ...values });
   const io = {
     in(target) {
-      assert.equal(target, getUserSocketRoom(userId));
+      if (target === getUserSocketRoom(userId)) {
+        return {
+          socketsJoin(id) {
+            joinedRoom = id;
+          },
+        };
+      }
+      assert.equal(target, roomId.toString());
       return {
-        socketsJoin(id) {
-          joinedRoom = id;
+        async fetchSockets() {
+          return [{ data: { user: { id: userId } } }];
+        },
+      };
+    },
+    to(target) {
+      assert.equal(target, roomId.toString());
+      return {
+        emit(event, payload) {
+          participantEvent = { event, payload };
         },
       };
     },
@@ -96,6 +113,10 @@ test("room creation joins the host's authenticated sockets to live updates", asy
 
     assert.equal(responseStatus, 201);
     assert.equal(joinedRoom, roomId.toString());
+    assert.deepEqual(participantEvent, {
+      event: "room:participants:updated",
+      payload: { roomId: roomId.toString(), userIds: [userId] },
+    });
   } finally {
     Room.create = previousCreate;
   }
@@ -254,6 +275,87 @@ test("room member responses expose the persistent microphone lock", async () => 
   try {
     const members = await getRoomMembers(roomId.toString(), userId.toString());
     assert.equal(members[0].microphoneLocked, true);
+  } finally {
+    Room.findById = previousFindById;
+  }
+});
+
+test("room members API includes live Socket.IO presence", async () => {
+  const previousFindById = Room.findById;
+  const roomId = new mongoose.Types.ObjectId();
+  const hostId = new mongoose.Types.ObjectId();
+  const participantId = new mongoose.Types.ObjectId();
+  const room = {
+    _id: roomId,
+    presenterId: hostId,
+    status: "active",
+    members: [
+      {
+        userId: { _id: hostId, displayName: "Host" },
+        role: "host",
+        membershipStatus: "accepted",
+        canDraw: true,
+        microphoneLocked: false,
+      },
+      {
+        userId: { _id: participantId, displayName: "Participant" },
+        role: "participant",
+        membershipStatus: "accepted",
+        canDraw: false,
+        microphoneLocked: true,
+      },
+    ],
+  };
+  Room.findById = () => ({
+    async populate() {
+      return room;
+    },
+  });
+  const io = {
+    in(id) {
+      assert.equal(id, roomId.toString());
+      return {
+        async fetchSockets() {
+          return [{ data: { user: { id: participantId.toString() } } }];
+        },
+      };
+    },
+  };
+  const response = {
+    statusCode: null,
+    body: null,
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    json(body) {
+      this.body = body;
+      return this;
+    },
+  };
+
+  try {
+    await listRoomMembersController(
+      {
+        params: { roomId: roomId.toString() },
+        userId: hostId.toString(),
+        app: { get: () => io },
+      },
+      response,
+      (error) => {
+        throw error;
+      },
+    );
+
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(
+      response.body.members.map(({ userId, isConnected }) => [userId, isConnected]),
+      [
+        [hostId.toString(), false],
+        [participantId.toString(), true],
+      ],
+    );
+    assert.equal(response.body.members[1].microphoneLocked, true);
   } finally {
     Room.findById = previousFindById;
   }
