@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  Circle,
   Ellipse,
   Group,
   Image as KonvaImage,
@@ -17,36 +18,19 @@ import {
   recognizeStroke,
 } from "./shapeRecognition.js";
 import { eraseStrokeAtPoint } from "./eraserGeometry.js";
+import {
+  getShapeAnchorPoint,
+  projectPointToShapeEdge,
+} from "../../whiteboard/utils/connectorGeometry.js";
+import { translateObjects } from "../../whiteboard/utils/objectMovement.js";
 
 const MIN_SCALE = 0.1;
 const MAX_SCALE = 4;
 const GRID_SIZE = 24;
+const CONNECTABLE_TYPES = ["rectangle", "roundedRect", "ellipse", "triangle", "diamond", "text"];
 
 function clampScale(scale) {
   return Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale));
-}
-
-function attachmentPoint(shape, side) {
-  const centerX = shape.x + shape.width / 2;
-  const centerY = shape.y + shape.height / 2;
-  if (side === "top") return { x: centerX, y: shape.y };
-  if (side === "right") return { x: shape.x + shape.width, y: centerY };
-  if (side === "bottom") return { x: centerX, y: shape.y + shape.height };
-  return { x: shape.x, y: centerY };
-}
-
-function nearestSide(shape, point) {
-  const distances = [
-    { side: "top", point: attachmentPoint(shape, "top") },
-    { side: "right", point: attachmentPoint(shape, "right") },
-    { side: "bottom", point: attachmentPoint(shape, "bottom") },
-    { side: "left", point: attachmentPoint(shape, "left") },
-  ];
-  return distances.reduce((nearest, candidate) =>
-    distance(point, candidate.point) < distance(point, nearest.point)
-      ? candidate
-      : nearest,
-  ).side;
 }
 
 function pointInPolygon(point, vertices) {
@@ -74,7 +58,8 @@ function objectContainsPoint(object, point) {
   ) return false;
 
   const padding = (object.strokeWidth ?? 0) / 2 + 2;
-  if (object.type === "ellipse") {
+  const shapeType = object.boxShape ?? (object.type === "text" ? "roundedRect" : object.type);
+  if (shapeType === "ellipse") {
     const radiusX = object.width / 2 + padding;
     const radiusY = object.height / 2 + padding;
     return (
@@ -82,10 +67,10 @@ function objectContainsPoint(object, point) {
       ((point.y - (object.y + object.height / 2)) / radiusY) ** 2
     ) <= 1;
   }
-  if (object.type === "triangle" || object.type === "diamond") {
-    const sides = object.type === "triangle" ? 3 : 4;
+  if (shapeType === "triangle" || shapeType === "diamond") {
+    const sides = shapeType === "triangle" ? 3 : 4;
     const radius = Math.max(Math.min(object.width, object.height) / 2, 1) + padding;
-    const rotation = ((object.rotation ?? 0) + (object.type === "diamond" ? 45 : 0)) * Math.PI / 180;
+    const rotation = ((object.rotation ?? 0) + (shapeType === "diamond" ? 45 : 0)) * Math.PI / 180;
     const vertices = Array.from({ length: sides }, (_, index) => {
       const angle = (index * Math.PI * 2) / sides - Math.PI / 2 + rotation;
       return {
@@ -96,6 +81,18 @@ function objectContainsPoint(object, point) {
     return pointInPolygon(point, vertices) || vertices.some((vertex, index) =>
       pointToSegmentDistance(point, vertex, vertices[(index + 1) % vertices.length]) <= padding,
     );
+  }
+  if (shapeType === "roundedRect") {
+    const radius = Math.min(
+      object.cornerRadius ?? (object.type === "text" ? 8 : 16),
+      object.width / 2,
+      object.height / 2,
+    );
+    const closestPoint = {
+      x: Math.min(object.x + object.width - radius, Math.max(object.x + radius, point.x)),
+      y: Math.min(object.y + object.height - radius, Math.max(object.y + radius, point.y)),
+    };
+    return distance(point, closestPoint) <= radius + padding;
   }
 
   return (
@@ -112,6 +109,9 @@ function CanvasImageObject({
   nodeRefs,
   selectObject,
   updateObject,
+  startObjectDrag,
+  moveObjectDrag,
+  finishObjectDrag,
   onImageError,
 }) {
   const [image, setImage] = useState(null);
@@ -141,7 +141,9 @@ function CanvasImageObject({
       draggable={tool === "select" && !object.locked}
       onClick={(event) => selectObject(event, object)}
       onTap={(event) => selectObject(event, object)}
-      onDragEnd={(event) => updateObject(object.id, { x: event.target.x(), y: event.target.y() })}
+      onDragStart={(event) => startObjectDrag(object.id, event)}
+      onDragMove={(event) => moveObjectDrag(object.id, event)}
+      onDragEnd={(event) => finishObjectDrag(object.id, event)}
       onTransformEnd={(event) => {
         const node = event.target;
         const scaleX = node.scaleX();
@@ -215,9 +217,12 @@ export default function InfiniteCanvas({
   const [draft, setDraft] = useState(null);
   const [draftStroke, setDraftStroke] = useState(null);
   const [draftConnector, setDraftConnector] = useState(null);
+  const [connectorAnchorDraft, setConnectorAnchorDraft] = useState(null);
+  const [objectDragPreview, setObjectDragPreview] = useState(null);
   const [laserStrokes, setLaserStrokes] = useState([]);
   const [editingId, setEditingId] = useState(null);
   const transformerRef = useRef(null);
+  const objectDragRef = useRef(null);
   const eraserActiveRef = useRef(false);
   const lastEraserPointRef = useRef(null);
   const lastLaserEmitAtRef = useRef(0);
@@ -247,6 +252,7 @@ export default function InfiniteCanvas({
     const transformer = transformerRef.current;
     if (!transformer) return;
     const nodes = selectedIds
+      .filter((id) => objects.find((object) => object.id === id)?.type !== "connector")
       .map((id) => objectNodeRefs.current[id])
       .filter(Boolean);
     transformer.nodes(nodes);
@@ -421,11 +427,7 @@ export default function InfiniteCanvas({
 
     if (isConnectorTool) {
       const sourceShape = [...objects].reverse().find((object) =>
-        ["rectangle", "roundedRect", "ellipse", "triangle", "diamond", "text"].includes(object.type) &&
-        point.x >= object.x &&
-        point.x <= object.x + object.width &&
-        point.y >= object.y &&
-        point.y <= object.y + object.height,
+        CONNECTABLE_TYPES.includes(object.type) && objectContainsPoint(object, point),
       );
       setDraftConnector({
         route: connectorRoute,
@@ -433,7 +435,9 @@ export default function InfiniteCanvas({
         start: point,
         end: point,
         sourceShapeId: sourceShape?.id,
-        sourceSide: sourceShape ? nearestSide(sourceShape, point) : null,
+        sourceAnchor: sourceShape ? projectPointToShapeEdge(sourceShape, point) : null,
+        targetShapeId: null,
+        targetAnchor: null,
       });
       setSelectedIds([]);
       return;
@@ -474,6 +478,7 @@ export default function InfiniteCanvas({
       const object = {
         id: crypto.randomUUID(),
         type: "text",
+        boxShape: "roundedRect",
         x: point.x,
         y: point.y,
         width: 240,
@@ -495,6 +500,7 @@ export default function InfiniteCanvas({
       setObjects((current) => [...current, object]);
       setSelectedIds([object.id]);
       setEditingId(object.id);
+      onToolChange("select");
     } else if (tool === "select") {
       setSelectedIds([]);
     }
@@ -514,7 +520,15 @@ export default function InfiniteCanvas({
         }));
       }
       if (draftConnector) {
-        setDraftConnector((current) => ({ ...current, end: point }));
+        const targetShape = [...objects].reverse().find((object) =>
+          CONNECTABLE_TYPES.includes(object.type) && objectContainsPoint(object, point),
+        );
+        setDraftConnector((current) => ({
+          ...current,
+          end: point,
+          targetShapeId: targetShape?.id ?? null,
+          targetAnchor: targetShape ? projectPointToShapeEdge(targetShape, point) : null,
+        }));
       }
       return;
     }
@@ -579,13 +593,11 @@ export default function InfiniteCanvas({
     }
 
     if (draftConnector) {
-      const targetShape = [...objects].reverse().find((object) =>
-        ["rectangle", "roundedRect", "ellipse", "triangle", "diamond", "text"].includes(object.type) &&
-        draftConnector.end.x >= object.x &&
-        draftConnector.end.x <= object.x + object.width &&
-        draftConnector.end.y >= object.y &&
-        draftConnector.end.y <= object.y + object.height,
-      );
+      const targetShape = objects.find((object) => object.id === draftConnector.targetShapeId) ??
+        [...objects].reverse().find((object) =>
+          CONNECTABLE_TYPES.includes(object.type) &&
+          objectContainsPoint(object, draftConnector.end),
+        );
       const sourceShape = objects.find((object) => object.id === draftConnector.sourceShapeId);
       if (sourceShape && targetShape && sourceShape.id !== targetShape.id) {
         const connector = {
@@ -593,8 +605,10 @@ export default function InfiniteCanvas({
           type: "connector",
           sourceShapeId: sourceShape.id,
           targetShapeId: targetShape.id,
-          sourceSide: nearestSide(sourceShape, draftConnector.start),
-          targetSide: nearestSide(targetShape, draftConnector.end),
+          sourceAnchor: draftConnector.sourceAnchor ??
+            projectPointToShapeEdge(sourceShape, draftConnector.start),
+          targetAnchor: draftConnector.targetAnchor ??
+            projectPointToShapeEdge(targetShape, draftConnector.end),
           route: draftConnector.route,
           arrowStyle: draftConnector.arrowStyle,
           stroke: "#5368cf",
@@ -665,13 +679,84 @@ export default function InfiniteCanvas({
     }
   };
 
+  const startObjectDrag = (objectId) => {
+    const draggingIds = selectedIds.includes(objectId) ? selectedIds : [objectId];
+    const positions = new Map(
+      objects
+        .filter((object) =>
+          draggingIds.includes(object.id) &&
+          !object.locked &&
+          Number.isFinite(object.x) &&
+          Number.isFinite(object.y) &&
+          objectNodeRefs.current[object.id],
+        )
+        .map((object) => [object.id, { x: object.x, y: object.y }]),
+    );
+    objectDragRef.current = positions.size > 1
+      ? { objectId, positions }
+      : null;
+    setObjectDragPreview(null);
+  };
+
+  const moveObjectDrag = (objectId, event) => {
+    const drag = objectDragRef.current;
+    const start = drag?.positions.get(objectId);
+    if (!drag || !start) return;
+
+    const deltaX = event.target.x() - start.x;
+    const deltaY = event.target.y() - start.y;
+    setObjectDragPreview({ positions: drag.positions, x: deltaX, y: deltaY });
+    for (const [selectedId, position] of drag.positions) {
+      if (selectedId === objectId) continue;
+      objectNodeRefs.current[selectedId]?.position({
+        x: position.x + deltaX,
+        y: position.y + deltaY,
+      });
+    }
+  };
+
+  const finishObjectDrag = (objectId, event) => {
+    const drag = objectDragRef.current;
+    objectDragRef.current = null;
+    setObjectDragPreview(null);
+    if (!drag) {
+      updateObject(objectId, { x: event.target.x(), y: event.target.y() });
+      return;
+    }
+
+    const start = drag.positions.get(objectId);
+    if (!start) return;
+    const deltaX = event.target.x() - start.x;
+    const deltaY = event.target.y() - start.y;
+    setObjects((current) => translateObjects(
+      current,
+      drag.positions,
+      { x: deltaX, y: deltaY },
+    ));
+  };
+
   const getConnectorPoints = (connector, currentObjects = objects) => {
-    const source = currentObjects.find((object) => object.id === connector.sourceShapeId);
-    const target = currentObjects.find((object) => object.id === connector.targetShapeId);
+    const displayedObjects = objectDragPreview
+      ? currentObjects.map((object) => {
+          const position = objectDragPreview.positions.get(object.id);
+          return position
+            ? {
+                ...object,
+                x: position.x + objectDragPreview.x,
+                y: position.y + objectDragPreview.y,
+              }
+            : object;
+        })
+      : currentObjects;
+    const source = displayedObjects.find((object) => object.id === connector.sourceShapeId);
+    const target = displayedObjects.find((object) => object.id === connector.targetShapeId);
     if (!source || !target) return null;
 
-    const start = attachmentPoint(source, connector.sourceSide);
-    const end = attachmentPoint(target, connector.targetSide);
+    const activeConnector = connectorAnchorDraft?.id === connector.id
+      ? { ...connector, [connectorAnchorDraft.endpoint]: connectorAnchorDraft.anchor }
+      : connector;
+    const start = getShapeAnchorPoint(source, activeConnector.sourceAnchor, activeConnector.sourceSide);
+    const end = getShapeAnchorPoint(target, activeConnector.targetAnchor, activeConnector.targetSide);
 
     if (connector.route === "elbow") {
       const horizontal = Math.abs(end.x - start.x) >= Math.abs(end.y - start.y);
@@ -769,6 +854,18 @@ export default function InfiniteCanvas({
     </Group>
   );
 
+  const draftSourceShape = objects.find((object) => object.id === draftConnector?.sourceShapeId);
+  const draftTargetShape = objects.find((object) => object.id === draftConnector?.targetShapeId);
+  const draftSourcePoint = draftSourceShape
+    ? getShapeAnchorPoint(draftSourceShape, draftConnector.sourceAnchor)
+    : draftConnector?.start;
+  const draftTargetPoint = draftTargetShape
+    ? getShapeAnchorPoint(draftTargetShape, draftConnector.targetAnchor)
+    : draftConnector?.end;
+  const hasTransformableSelection = selectedIds.some((id) =>
+    objects.find((object) => object.id === id)?.type !== "connector",
+  );
+
   return (
     <div
       ref={containerRef}
@@ -820,6 +917,7 @@ export default function InfiniteCanvas({
                 ),
               });
             }}
+            onBlur={() => setEditingId(null)}
             onKeyDown={(event) => {
               if (event.key === "Escape" || ((event.metaKey || event.ctrlKey) && event.key === "Enter")) {
                 event.currentTarget.blur();
@@ -860,6 +958,9 @@ export default function InfiniteCanvas({
                   nodeRefs={objectNodeRefs}
                   selectObject={selectObject}
                   updateObject={updateObject}
+                  startObjectDrag={startObjectDrag}
+                  moveObjectDrag={moveObjectDrag}
+                  finishObjectDrag={finishObjectDrag}
                   onImageError={onImageError}
                 />
               );
@@ -894,6 +995,8 @@ export default function InfiniteCanvas({
               );
             }
             if (object.type === "text") {
+              const boxType = object.boxShape ?? "roundedRect";
+              const centeredText = ["ellipse", "triangle", "diamond"].includes(boxType);
               return (
                 <Group
                   key={object.id}
@@ -919,8 +1022,10 @@ export default function InfiniteCanvas({
                     setEditingId(object.id);
                     setSelectedIds([object.id]);
                   }}
+                  onDragStart={(event) => startObjectDrag(object.id, event)}
+                  onDragMove={(event) => moveObjectDrag(object.id, event)}
                   onDragEnd={(event) => {
-                    updateObject(object.id, { x: event.target.x(), y: event.target.y() });
+                    finishObjectDrag(object.id, event);
                   }}
                   onTransformEnd={(event) => {
                     const node = event.target;
@@ -937,13 +1042,15 @@ export default function InfiniteCanvas({
                     });
                   }}
                 >
-                  <Rect
-                    width={object.width}
-                    height={object.height}
-                    fill={object.background}
-                    opacity={object.opacity}
-                    cornerRadius={8}
-                  />
+                  {renderShape({
+                    ...object,
+                    type: boxType,
+                    fill: object.background,
+                    stroke: object.boxStroke ?? "#cbd3df",
+                    strokeWidth: 1,
+                    dash: [],
+                    cornerRadius: boxType === "roundedRect" ? object.cornerRadius ?? 8 : 0,
+                  })}
                   <Text
                     text={object.text || " "}
                     width={object.width}
@@ -954,6 +1061,7 @@ export default function InfiniteCanvas({
                     fontStyle={`${object.italic ? "italic " : ""}${object.bold ? "bold" : "normal"}`.trim()}
                     textDecoration={object.underline ? "underline" : ""}
                     align={object.align}
+                    verticalAlign={centeredText ? "middle" : "top"}
                     fill={object.textColor}
                     lineHeight={object.lineHeight}
                     opacity={object.opacity * (editingId === object.id ? 0.15 : 1)}
@@ -998,8 +1106,10 @@ export default function InfiniteCanvas({
                 draggable={(tool === "select" || isShapeTool) && !object.locked}
                 onClick={(event) => selectObject(event, object)}
                 onTap={(event) => selectObject(event, object)}
+                onDragStart={(event) => startObjectDrag(object.id, event)}
+                onDragMove={(event) => moveObjectDrag(object.id, event)}
                 onDragEnd={(event) => {
-                  updateObject(object.id, { x: event.target.x(), y: event.target.y() });
+                  finishObjectDrag(object.id, event);
                 }}
                 onTransformEnd={(event) => {
                   const node = event.target;
@@ -1020,6 +1130,44 @@ export default function InfiniteCanvas({
               </Group>
             );
           })}
+          {objects
+            .filter((object) => object.type === "connector" && selectedIds.includes(object.id))
+            .flatMap((connector) => {
+              const source = objects.find((object) => object.id === connector.sourceShapeId);
+              const target = objects.find((object) => object.id === connector.targetShapeId);
+              const points = getConnectorPoints(connector);
+              if (!source || !target || !points) return [];
+              return [
+                ["sourceAnchor", source, points[0], points[1]],
+                ["targetAnchor", target, points[points.length - 2], points[points.length - 1]],
+              ].map(([endpoint, shape, x, y]) => (
+                <Circle
+                  key={`${connector.id}-${endpoint}`}
+                  x={x}
+                  y={y}
+                  radius={6}
+                  fill="#ffffff"
+                  stroke="#5368cf"
+                  strokeWidth={2}
+                  draggable
+                  onMouseDown={(event) => {
+                    event.cancelBubble = true;
+                  }}
+                  onTouchStart={(event) => {
+                    event.cancelBubble = true;
+                  }}
+                  onDragMove={(event) => {
+                    const anchor = projectPointToShapeEdge(shape, event.target.position());
+                    setConnectorAnchorDraft({ id: connector.id, endpoint, anchor });
+                  }}
+                  onDragEnd={(event) => {
+                    const anchor = projectPointToShapeEdge(shape, event.target.position());
+                    updateObject(connector.id, { [endpoint]: anchor });
+                    setConnectorAnchorDraft(null);
+                  }}
+                />
+              ));
+            })}
           {remoteLaserStrokes.map((stroke) => renderLaserStroke(stroke, stroke.key))}
           {laserStrokes.map((stroke) => renderLaserStroke(stroke, stroke.id))}
           {draftStroke && (
@@ -1041,20 +1189,10 @@ export default function InfiniteCanvas({
           {draftConnector && (
             <Line
               points={[
-                draftConnector.sourceShapeId
-                  ? attachmentPoint(
-                      objects.find((object) => object.id === draftConnector.sourceShapeId),
-                      draftConnector.sourceSide,
-                    ).x
-                  : draftConnector.start.x,
-                draftConnector.sourceShapeId
-                  ? attachmentPoint(
-                      objects.find((object) => object.id === draftConnector.sourceShapeId),
-                      draftConnector.sourceSide,
-                    ).y
-                  : draftConnector.start.y,
-                draftConnector.end.x,
-                draftConnector.end.y,
+                draftSourcePoint.x,
+                draftSourcePoint.y,
+                draftTargetPoint.x,
+                draftTargetPoint.y,
               ]}
               stroke="#5368cf"
               strokeWidth={2}
@@ -1080,7 +1218,7 @@ export default function InfiniteCanvas({
               }, true)}
             </Group>
           )}
-          {selectedIds.length > 0 && (
+          {hasTransformableSelection && (
             <Transformer
               ref={transformerRef}
               rotateEnabled

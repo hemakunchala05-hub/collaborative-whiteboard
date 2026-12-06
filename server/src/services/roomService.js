@@ -53,9 +53,37 @@ async function findActiveRoom(roomId) {
 }
 
 function requireHost(room, hostId, action) {
-  if (room.hostId.toString() !== hostId) {
+  const hostMember = room.members?.find(
+    (member) => idString(member.userId) === hostId,
+  );
+  if (
+    room.hostId.toString() !== hostId ||
+    (hostMember && hostMember.membershipStatus !== "accepted")
+  ) {
     throw new ApiError(403, "HOST_REQUIRED", `Only the host can ${action}`);
   }
+}
+
+async function archiveRoomForMember(room, member, board) {
+  await PersonalBoard.findOneAndUpdate(
+    {
+      ownerId: member.userId,
+      archivedFromRoomId: room._id,
+    },
+    {
+      $set: {
+        boardName: room.roomName,
+        objects: board?.objects ?? [],
+        thumbnail: board?.thumbnail ?? null,
+        version: 0,
+      },
+      $setOnInsert: {
+        ownerId: member.userId,
+        archivedFromRoomId: room._id,
+      },
+    },
+    { upsert: true, new: true, runValidators: true },
+  );
 }
 
 export async function createRoomForUser(userId, roomName) {
@@ -370,6 +398,24 @@ export async function leaveRoomForUser(roomId, userId) {
     throw new ApiError(404, "ROOM_MEMBER_NOT_FOUND", "Room member not found");
   }
 
+  const wasHost = room.hostId.toString() === userId;
+  const wasPresenter = room.presenterId.toString() === userId;
+  const nextHostCandidates = wasHost
+    ? room.members.filter((candidate) => (
+      candidate.membershipStatus === "accepted" &&
+      idString(candidate.userId) !== userId
+    ))
+    : [];
+  const nextHost = nextHostCandidates.length > 0
+    ? nextHostCandidates[Math.floor(Math.random() * nextHostCandidates.length)]
+    : null;
+  const board = member.membershipStatus === "accepted"
+    ? await Board.findOne({ roomId: room._id }).lean()
+    : null;
+  if (member.membershipStatus === "accepted") {
+    await archiveRoomForMember(room, member, board);
+  }
+
   member.membershipStatus = "left";
   member.connectionStatus = "offline";
   room.pendingRequests = room.pendingRequests.filter(
@@ -377,13 +423,27 @@ export async function leaveRoomForUser(roomId, userId) {
   );
 
   let newPresenterId = null;
-  if (
-    room.presenterId.toString() === userId &&
-    userId !== room.hostId.toString()
-  ) {
+  if (wasHost && nextHost) {
+    member.role = "participant";
+    nextHost.role = "host";
+    room.hostId = nextHost.userId;
+  }
+  if (wasPresenter) {
     if (member.role === "presenter") member.role = "participant";
-    room.presenterId = room.hostId;
-    newPresenterId = room.hostId.toString();
+    const nextPresenter = nextHost && wasHost
+      ? nextHost
+      : room.members.find((candidate) => (
+        candidate.membershipStatus === "accepted" &&
+        idString(candidate.userId) !== userId
+      ));
+    if (nextPresenter) {
+      room.presenterId = nextPresenter.userId;
+      if (nextPresenter.role === "participant") nextPresenter.role = "presenter";
+      newPresenterId = idString(nextPresenter.userId);
+    } else {
+      room.presenterId = room.hostId;
+      newPresenterId = room.hostId.toString();
+    }
   }
 
   await room.save();
@@ -391,6 +451,8 @@ export async function leaveRoomForUser(roomId, userId) {
     roomId: room._id.toString(),
     userId,
     newPresenterId,
+    hostId: room.hostId.toString(),
+    newHostId: nextHost ? idString(nextHost.userId) : null,
   };
 }
 
@@ -400,27 +462,16 @@ export async function endRoomForUser(roomId, hostId) {
 
   const board = await Board.findOne({ roomId: room._id }).lean();
   const retainedMembers = room.members.filter((member) =>
-    ["accepted", "left"].includes(member.membershipStatus),
+    member.membershipStatus === "accepted",
   );
   for (const member of retainedMembers) {
-    await PersonalBoard.findOneAndUpdate(
-      {
-        ownerId: member.userId,
-        archivedFromRoomId: room._id,
-      },
-      {
-        $setOnInsert: {
-          ownerId: member.userId,
-          archivedFromRoomId: room._id,
-          boardName: room.roomName,
-          objects: board?.objects ?? [],
-          thumbnail: board?.thumbnail ?? null,
-          version: 0,
-        },
-      },
-      { upsert: true, new: true, runValidators: true },
-    );
+    await archiveRoomForMember(room, member, board);
   }
+  const savedArchives = await PersonalBoard.find({
+    archivedFromRoomId: room._id,
+  })
+    .select("ownerId")
+    .lean();
 
   const userIds = new Set(
     room.members
@@ -439,8 +490,8 @@ export async function endRoomForUser(roomId, hostId) {
   return {
     roomId: room._id.toString(),
     userIds: Array.from(userIds),
-    archivedUserIds: retainedMembers
-      .map((member) => idString(member.userId))
+    archivedUserIds: savedArchives
+      .map((archive) => idString(archive.ownerId))
       .filter(Boolean),
     status: "ended",
   };

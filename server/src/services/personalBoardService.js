@@ -15,6 +15,7 @@ function toBoardResponse(board) {
     thumbnail: board.thumbnail ?? null,
     version: board.version ?? 0,
     updatedAt: board.updatedAt ?? null,
+    archivedFromRoomId: idString(board.archivedFromRoomId) ?? null,
   };
 }
 
@@ -34,7 +35,7 @@ export async function createPersonalBoard(userId, boardName) {
 
 export async function listPersonalBoards(userId) {
   const boards = await PersonalBoard.find({ ownerId: userId })
-    .select("_id boardName thumbnail updatedAt")
+    .select("_id boardName thumbnail updatedAt archivedFromRoomId")
     .sort({ updatedAt: -1 })
     .lean();
 
@@ -43,6 +44,7 @@ export async function listPersonalBoards(userId) {
     boardName: board.boardName,
     thumbnail: board.thumbnail ?? null,
     updatedAt: board.updatedAt ?? null,
+    archivedFromRoomId: idString(board.archivedFromRoomId) ?? null,
     boardType: "personal",
   }));
 }
@@ -84,12 +86,30 @@ export async function savePersonalBoard(
 
   const versionFilter = expectedVersion === 0 ? { $in: [0, null] } : expectedVersion;
   const board = await PersonalBoard.findOneAndUpdate(
-    { _id: boardId, ownerId: userId, version: versionFilter },
+    {
+      _id: boardId,
+      ownerId: userId,
+      archivedFromRoomId: null,
+      version: versionFilter,
+    },
     { $set: { objects, thumbnail }, $inc: { version: 1 } },
     { new: true, runValidators: true },
   ).lean();
 
   if (!board) {
+    const archived = await PersonalBoard.exists({
+      _id: boardId,
+      ownerId: userId,
+      archivedFromRoomId: { $ne: null },
+    });
+    if (archived) {
+      throw new ApiError(
+        403,
+        "ARCHIVED_BOARD_READ_ONLY",
+        "Archived meeting boards are read-only",
+      );
+    }
+
     const exists = await PersonalBoard.exists({ _id: boardId, ownerId: userId });
     if (!exists) {
       throw new ApiError(404, "BOARD_NOT_FOUND", "Board not found");

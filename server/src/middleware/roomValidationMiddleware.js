@@ -19,6 +19,10 @@ const createRoomSchema = z
 const renameRoomSchema = z.object({ roomName: z.string().trim().min(1).max(80) }).strict();
 const coordinateSchema = z.number().finite().min(-10_000_000).max(10_000_000);
 const dimensionSchema = z.number().finite().positive().max(1_000_000);
+const connectorAnchorSchema = z.object({
+  x: z.number().finite().min(0).max(1),
+  y: z.number().finite().min(0).max(1),
+}).strict();
 const imageSourceSchema = z
   .string()
   .max(14 * 1024 * 1024)
@@ -65,6 +69,7 @@ const boardObjectSchema = z
     dash: z.array(z.number().finite().min(0).max(10_000)).max(32).optional(),
     src: imageSourceSchema.optional(),
     text: z.string().max(100_000).optional(),
+    boxShape: z.enum(["rectangle", "roundedRect", "ellipse", "triangle", "diamond"]).optional(),
     fill: z.string().max(512).optional(),
     stroke: z.string().max(512).optional(),
     background: z.string().max(512).optional(),
@@ -73,6 +78,8 @@ const boardObjectSchema = z
     source: z.enum(["file", "url"]).optional(),
     sourceShapeId: z.string().max(128).optional(),
     targetShapeId: z.string().max(128).optional(),
+    sourceAnchor: connectorAnchorSchema.optional(),
+    targetAnchor: connectorAnchorSchema.optional(),
     sourceSide: z.enum(["top", "right", "bottom", "left"]).optional(),
     targetSide: z.enum(["top", "right", "bottom", "left"]).optional(),
     route: z.enum(["straight", "elbow", "curved"]).optional(),

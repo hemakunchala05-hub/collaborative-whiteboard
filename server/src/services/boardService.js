@@ -43,7 +43,7 @@ export async function listRoomsForUser(userId) {
     members: {
       $elemMatch: {
         userId: userObjectId,
-        membershipStatus: { $in: ["accepted", "left"] },
+        membershipStatus: "accepted",
       },
     },
   }).lean();
@@ -97,7 +97,9 @@ export async function getRoomBoard(roomId, userId) {
   if (!room) {
     throw new ApiError(404, "ROOM_NOT_FOUND", "Room not found");
   }
-  const member = getRoomMember(room, userId);
+  const member = room.status === "active"
+    ? getAcceptedMember(room, userId)
+    : getRoomMember(room, userId);
   const board = await Board.findOne({ roomId: room._id }).lean();
 
   return {

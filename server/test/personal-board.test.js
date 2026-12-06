@@ -47,6 +47,7 @@ test("personal boards are created for their owner and listed with previews", asy
   const previousFind = PersonalBoard.find;
   const userId = new mongoose.Types.ObjectId();
   const boardId = new mongoose.Types.ObjectId();
+  const archivedRoomId = new mongoose.Types.ObjectId();
   const updatedAt = new Date();
   let created;
   PersonalBoard.create = async (values) => {
@@ -57,7 +58,7 @@ test("personal boards are created for their owner and listed with previews", asy
     assert.deepEqual(filter, { ownerId: userId.toString() });
     return {
       select(fields) {
-        assert.equal(fields, "_id boardName thumbnail updatedAt");
+        assert.equal(fields, "_id boardName thumbnail updatedAt archivedFromRoomId");
         return this;
       },
       sort(order) {
@@ -69,6 +70,7 @@ test("personal boards are created for their owner and listed with previews", asy
         boardName: "Planning",
         thumbnail: "data:image/jpeg;base64,ZmFrZQ==",
         updatedAt,
+        archivedFromRoomId: archivedRoomId,
       }],
     };
   };
@@ -84,6 +86,7 @@ test("personal boards are created for their owner and listed with previews", asy
     assert.equal(boards[0].boardId, boardId.toString());
     assert.equal(boards[0].boardType, "personal");
     assert.equal(boards[0].updatedAt, updatedAt);
+    assert.equal(boards[0].archivedFromRoomId, archivedRoomId.toString());
   } finally {
     PersonalBoard.create = previousCreate;
     PersonalBoard.find = previousFind;
@@ -161,7 +164,9 @@ test("personal board saves use optimistic versions and reject stale edits", asyn
       }),
     };
   };
-  PersonalBoard.exists = async () => true;
+  PersonalBoard.exists = async (filter) => (
+    filter.archivedFromRoomId ? null : true
+  );
 
   try {
     const result = await savePersonalBoard(
@@ -175,6 +180,7 @@ test("personal board saves use optimistic versions and reject stale edits", asyn
     assert.deepEqual(filter, {
       _id: boardId,
       ownerId: userId,
+      archivedFromRoomId: null,
       version: { $in: [0, null] },
     });
     assert.deepEqual(update.$set, { objects, thumbnail });
@@ -187,6 +193,35 @@ test("personal board saves use optimistic versions and reject stale edits", asyn
       (error) => {
         assert.equal(error.statusCode, 409);
         assert.equal(error.code, "BOARD_VERSION_CONFLICT");
+        return true;
+      },
+    );
+  } finally {
+    PersonalBoard.findOneAndUpdate = previousFindOneAndUpdate;
+    PersonalBoard.exists = previousExists;
+  }
+});
+
+test("archived meeting boards cannot be edited", async () => {
+  const previousFindOneAndUpdate = PersonalBoard.findOneAndUpdate;
+  const previousExists = PersonalBoard.exists;
+  const userId = new mongoose.Types.ObjectId().toString();
+  const boardId = new mongoose.Types.ObjectId().toString();
+  PersonalBoard.findOneAndUpdate = () => ({ lean: async () => null });
+  PersonalBoard.exists = async () => true;
+
+  try {
+    await assert.rejects(
+      savePersonalBoard(
+        boardId,
+        userId,
+        [{ id: "shape-1", type: "rectangle" }],
+        "data:image/jpeg;base64,ZmFrZQ==",
+        0,
+      ),
+      (error) => {
+        assert.equal(error.statusCode, 403);
+        assert.equal(error.code, "ARCHIVED_BOARD_READ_ONLY");
         return true;
       },
     );

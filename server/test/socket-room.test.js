@@ -6,8 +6,8 @@ import registerSocketHandlers, {
   broadcastRoomParticipants,
   canSendRoomLaser,
   getConnectedRoomUserIds,
-  joinAcceptedSocketRooms,
   joinAuthenticatedSocketRoom,
+  leaveAuthenticatedSocketRoom,
   normalizeLaserStroke,
 } from "../src/sockets/index.js";
 
@@ -48,48 +48,43 @@ test("socket can join an active room only after membership is persisted", async 
   }
 });
 
-test("socket reconnect joins only rooms with accepted membership", async () => {
-  const previousFind = Room.find;
-  const roomId = new mongoose.Types.ObjectId();
+test("new socket connections join the user room, not every accepted meeting", () => {
   const userId = new mongoose.Types.ObjectId().toString();
   const joinedRooms = [];
-  let membershipFilter;
-  Room.find = (filter) => {
-    membershipFilter = filter;
-    return {
-      select(selection) {
-        assert.equal(selection, "_id");
-        return {
-          async lean() {
-            return [{ _id: roomId }];
-          },
-        };
-      },
-    };
-  };
+  const socketHandlers = new Map();
   const socket = {
+    id: "test-socket",
     data: { user: { id: userId } },
-    async join(id) {
-      joinedRooms.push(id);
+    join: async (id) => joinedRooms.push(id),
+    on: (event, handler) => socketHandlers.set(event, handler),
+    emit: () => {},
+  };
+  const io = {
+    on(event, handler) {
+      assert.equal(event, "connection");
+      this.connectionHandler = handler;
     },
   };
 
-  try {
-    await joinAcceptedSocketRooms(socket);
+  registerSocketHandlers(io);
+  io.connectionHandler(socket);
+  assert.deepEqual(joinedRooms, [`user:${userId}`]);
+  assert.equal(socketHandlers.has("room:leave"), true);
+});
 
-    assert.deepEqual(membershipFilter, {
-      status: "active",
-      members: {
-        $elemMatch: {
-          userId,
-          membershipStatus: "accepted",
-        },
-      },
-    });
-    assert.deepEqual(joinedRooms, [roomId.toString()]);
-  } finally {
-    Room.find = previousFind;
-  }
+test("socket can leave a live room and canonicalizes its room ID", async () => {
+  const roomId = new mongoose.Types.ObjectId();
+  let leftRoom;
+  const socket = {
+    rooms: new Set([roomId.toString()]),
+    async leave(id) {
+      leftRoom = id;
+    },
+  };
+
+  const result = await leaveAuthenticatedSocketRoom(socket, roomId.toString().toUpperCase());
+  assert.equal(leftRoom, roomId.toString());
+  assert.deepEqual(result, { roomId: roomId.toString(), left: true });
 });
 
 test("socket cannot join a room without persisted membership", async () => {

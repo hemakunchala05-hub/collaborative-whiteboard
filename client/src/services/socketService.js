@@ -66,8 +66,15 @@ export async function joinSocketRoom(roomId) {
   return result;
 }
 
-export function forgetSocketRoom(roomId) {
+export function leaveSocketRoom(roomId) {
   joinedRoomIds.delete(roomId);
+  if (socket.connected) {
+    socket.emit("room:leave", { roomId }, (result) => {
+      if (!result?.ok) {
+        console.error("Failed to leave the live room:", result?.error ?? "Unknown error");
+      }
+    });
+  }
 }
 
 export function disconnectSocket() {

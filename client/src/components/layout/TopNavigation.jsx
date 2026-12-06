@@ -22,11 +22,13 @@ export default function TopNavigation({
   onEndRoom,
   onLeaveRoom,
   canLeaveRoom = false,
+  leaveRoomLabel = "Leave room",
   roomCode,
   isHost = false,
   showShare = false,
   roomIsActive = false,
   readOnly = false,
+  readOnlyMessage = "Read-only: drawing disabled by host",
   saveState,
   saveError,
   onRetrySave,
@@ -182,7 +184,7 @@ export default function TopNavigation({
             )}
             {readOnly && (
               <span className="board-readonly-status" role="status">
-                Read-only: drawing disabled by host
+                {readOnlyMessage}
               </span>
             )}
             {displaySaveState === "conflict" && (
@@ -252,7 +254,7 @@ export default function TopNavigation({
         {canLeaveRoom && (
           <button className="leave-room-button" type="button" onClick={leaveRoom}>
             <LogOut size={15} />
-            Leave room
+            {leaveRoomLabel}
           </button>
         )}
         {roomActionError && (

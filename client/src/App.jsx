@@ -71,6 +71,10 @@ export default function App({
   const boardId = room?.roomId ?? personalBoard?.boardId;
   const roomId = room?.roomId;
   const isPersonalBoard = Boolean(personalBoard);
+  const isArchivedMeeting = Boolean(personalBoard?.archivedFromRoomId);
+  const isReadOnly = isArchivedMeeting ||
+    room?.status === "ended" ||
+    (room?.status === "active" && !room.canDraw);
   const boardName = room?.roomName ?? personalBoard?.boardName;
   const [tool, setTool] = useState("select");
   const [gridVisible, setGridVisible] = useState(true);
@@ -99,6 +103,8 @@ export default function App({
   const [boardReady, setBoardReady] = useState(!boardId);
   const [boardLoadError, setBoardLoadError] = useState("");
   const [isLeaving, setIsLeaving] = useState(false);
+  const [leaveDialogOpen, setLeaveDialogOpen] = useState(false);
+  const [leaveDialogError, setLeaveDialogError] = useState("");
   const [saveState, setSaveState] = useState(boardId ? "loading" : undefined);
   const [saveError, setSaveError] = useState("");
   const [saveCycle, setSaveCycle] = useState(0);
@@ -200,6 +206,8 @@ export default function App({
         onRoomUpdate?.({
           canDraw: currentMember.canDraw,
           isPresenter: currentMember.isPresenter,
+          role: currentMember.role,
+          hostId: result.hostId ?? room?.hostId,
         });
       }
     } catch (error) {
@@ -207,7 +215,7 @@ export default function App({
     } finally {
       setRoomMembersLoading(false);
     }
-  }, [currentUserId, onRoomUpdate, room?.status, roomId, token]);
+  }, [currentUserId, onRoomUpdate, room?.hostId, room?.status, roomId, token]);
 
   const updateVoiceState = useCallback((liveKitRoom) => {
     if (!liveKitRoom) return;
@@ -659,7 +667,13 @@ export default function App({
   }, [boardId, isPersonalBoard, onPersonalBoardUpdate, onRoomUpdate, token]);
 
   useEffect(() => {
-    if (!boardId || !token || !boardReady || boardConflictRef.current) return undefined;
+    if (
+      !boardId ||
+      !token ||
+      !boardReady ||
+      isReadOnly ||
+      boardConflictRef.current
+    ) return undefined;
     const snapshot = objects;
     const serializedSnapshot = JSON.stringify(snapshot);
     if (serializedSnapshot === lastSavedSnapshotRef.current) return undefined;
@@ -692,7 +706,7 @@ export default function App({
     }, 800);
 
     return () => window.clearTimeout(timer);
-  }, [boardId, boardReady, objects, persistSnapshot, saveCycle]);
+  }, [boardId, boardReady, isReadOnly, objects, persistSnapshot, saveCycle]);
 
   const flushBoardChanges = useCallback(async () => {
     if (saveInProgressRef.current) {
@@ -771,6 +785,15 @@ export default function App({
       setIsLeaving(false);
     }
   }, [flushBoardChanges, onBack, onLeaveRoom]);
+
+  const confirmLeaveRoom = async () => {
+    setLeaveDialogError("");
+    try {
+      await handleLeaveRoom();
+    } catch (error) {
+      setLeaveDialogError(describeError(error));
+    }
+  };
 
   const setObjects = useCallback((update) => {
     const previous = objectsRef.current;
@@ -978,7 +1001,7 @@ export default function App({
   }, [addImage]);
 
   const handleShortcuts = useCallback((event) => {
-    if (room?.status === "active" && !room.canDraw) return;
+    if (isReadOnly) return;
     const target = event.target;
     if (
       target instanceof HTMLInputElement ||
@@ -1046,7 +1069,7 @@ export default function App({
       t: "text",
     };
     if (!modifier && toolByKey[key]) setTool(toolByKey[key]);
-  }, [deleteSelected, duplicateSelected, pasteObjects, redo, room?.canDraw, room?.status, selectedIds, undo]);
+  }, [deleteSelected, duplicateSelected, isReadOnly, pasteObjects, redo, selectedIds, undo]);
 
   const changeTool = useCallback((nextTool) => {
     setTool(nextTool);
@@ -1081,30 +1104,36 @@ export default function App({
   }, [handleShortcuts]);
 
   return (
-    <div className={`workspace-shell ${room?.status === "active" && !room.canDraw ? "workspace-shell--readonly" : ""}`}>
+    <div className={`workspace-shell ${isReadOnly ? "workspace-shell--readonly" : ""}`}>
       <TopNavigation
         boardName={boardName}
-        canRename={room?.role === "host"}
+        canRename={room?.role === "host" && !isReadOnly}
         onRename={onRename}
         onBack={handleBack}
         onEndRoom={handleEndRoom}
-        onLeaveRoom={handleLeaveRoom}
+        onLeaveRoom={() => {
+          setLeaveDialogError("");
+          setLeaveDialogOpen(true);
+        }}
         canLeaveRoom={
-          room?.role !== "host" &&
           room?.membershipStatus !== "left" &&
           room?.status === "active"
         }
+        leaveRoomLabel={room?.role === "host" ? "Leave meeting" : "Leave room"}
         roomCode={room?.roomCode}
         isHost={room?.role === "host"}
         showShare={Boolean(room)}
         roomIsActive={room?.status === "active"}
-        readOnly={room?.status === "active" && !room.canDraw}
+        readOnly={isReadOnly}
+        readOnlyMessage={isArchivedMeeting || room?.status === "ended"
+          ? "Read-only meeting archive: export only"
+          : undefined}
         saveState={saveState}
         saveError={saveError}
         onRetrySave={() => setSaveCycle((current) => current + 1)}
         onReloadBoard={loadBoard}
-        canUndo={history.past.length > 0 && !(room?.status === "active" && !room.canDraw)}
-        canRedo={history.future.length > 0 && !(room?.status === "active" && !room.canDraw)}
+        canUndo={history.past.length > 0 && !isReadOnly}
+        canRedo={history.future.length > 0 && !isReadOnly}
         onUndo={undo}
         onRedo={redo}
         onExport={handleExport}
@@ -1199,7 +1228,7 @@ export default function App({
           objectNodeRefs={objectNodeRefs}
         />
       </main>
-      {tool === "image" && (
+      {!isReadOnly && tool === "image" && (
         <ImageToolbar
           onUpload={handleImageFile}
           onAddUrl={handleImageUrl}
@@ -1207,7 +1236,7 @@ export default function App({
           onClearError={() => setImageError("")}
         />
       )}
-      {(tool === "pen" || tool === "highlighter") && (
+      {!isReadOnly && (tool === "pen" || tool === "highlighter") && (
         <DrawingToolbar
           tool={tool}
           color={drawingColor}
@@ -1223,29 +1252,29 @@ export default function App({
           ))}
         />
       )}
-      {tool === "eraser" && (
+      {!isReadOnly && tool === "eraser" && (
         <EraserToolbar size={eraserSize} onSizeChange={setEraserSize} />
       )}
-      {tool === "laser" && (
+      {!isReadOnly && tool === "laser" && (
         <LaserPointerToolbar
           duration={laserDuration}
           onDurationChange={setLaserDuration}
         />
       )}
-      {tool === "connector" && (
+      {!isReadOnly && tool === "connector" && (
         <ConnectorToolbar
           route={connectorOptions.route}
           arrowStyle={connectorOptions.arrowStyle}
           onOptionsChange={updateConnectorOptions}
         />
       )}
-      {tool === "shapes" && (
+      {!isReadOnly && tool === "shapes" && (
         <ShapeToolToolbar
           shapeType={shapeType}
           onShapeTypeChange={setShapeType}
         />
       )}
-      {selectedIds.length > 0 && (
+      {!isReadOnly && selectedIds.length > 0 && (
         (() => {
           const selectedObjects = objects.filter((object) => selectedIds.includes(object.id));
           const imageObject = selectedObjects.find((object) => object.type === "image");
@@ -1275,6 +1304,7 @@ export default function App({
               <TextToolbar
                 object={textObject}
                 onChange={updateSelected}
+                onDelete={deleteSelected}
               />
             );
           }
@@ -1298,6 +1328,45 @@ export default function App({
         onFit={fitToScreen}
         onCenter={centerCanvas}
       />
+      {leaveDialogOpen && (
+        <div className="delete-board-overlay">
+          <section
+            className="delete-board-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="leave-room-title"
+            aria-describedby="leave-room-description"
+          >
+            <p className="eyebrow">Leave meeting</p>
+            <h2 id="leave-room-title">You are leaving this room</h2>
+            <p id="leave-room-description">
+              Leaving saves a read-only copy of this board to your dashboard. You can export it or delete it, but you will no longer be able to edit the meeting board.
+              {room?.role === "host" && " If other participants remain, host controls will pass to one of them and the meeting will stay active."}
+            </p>
+            {leaveDialogError && (
+              <p className="form-message form-message--error" role="alert">{leaveDialogError}</p>
+            )}
+            <div className="delete-board-dialog__actions">
+              <button
+                className="quiet-button"
+                type="button"
+                disabled={isLeaving}
+                onClick={() => setLeaveDialogOpen(false)}
+              >
+                Stay in room
+              </button>
+              <button
+                className="delete-board-confirm"
+                type="button"
+                disabled={isLeaving}
+                onClick={() => void confirmLeaveRoom()}
+              >
+                {isLeaving ? "Leaving…" : "Leave room"}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }

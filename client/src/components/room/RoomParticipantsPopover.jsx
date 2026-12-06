@@ -190,15 +190,28 @@ export default function RoomParticipantsPopover({
                         </button>
                       )}
                       {isSelf && member.microphoneLocked && (
-                        <button
-                          className="room-participant__action is-locked"
-                          type="button"
-                          aria-label="Your microphone is locked by the host"
-                          title="Your microphone is locked by the host"
-                          disabled
-                        >
-                          <MicOff size={15} />
-                        </button>
+                        isHost ? (
+                          <button
+                            className="room-participant__action is-locked"
+                            type="button"
+                            aria-label="Unlock your microphone"
+                            title="Unlock your microphone"
+                            disabled={isBusy}
+                            onClick={() => onToggleMicrophoneLock(member)}
+                          >
+                            <MicOff size={15} />
+                          </button>
+                        ) : (
+                          <button
+                            className="room-participant__action is-locked"
+                            type="button"
+                            aria-label="Your microphone is locked by the host"
+                            title="Your microphone is locked by the host"
+                            disabled
+                          >
+                            <MicOff size={15} />
+                          </button>
+                        )
                       )}
                     </span>
                   </li>

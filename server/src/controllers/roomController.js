@@ -21,9 +21,6 @@ import ApiError from "../utils/ApiError.js";
 export async function createRoom(req, res, next) {
   try {
     const room = await createRoomForUser(req.userId, req.body.roomName);
-    const io = req.app.get("io");
-    if (io) await io.in(getUserSocketRoom(req.userId)).socketsJoin(room.roomId);
-    if (io) await broadcastRoomParticipants(io, room.roomId);
     return res.status(201).json({ room });
   } catch (error) {
     return next(error);
@@ -98,7 +95,6 @@ export async function approveRoomRequest(req, res, next) {
       req.params.userId,
     );
     const userRoom = getUserSocketRoom(approval.userId);
-    await io.in(userRoom).socketsJoin(approval.roomId);
     await broadcastRoomParticipants(io, approval.roomId);
     io.to(approval.roomId).emit("room:members:updated", {
       roomId: approval.roomId,
@@ -154,6 +150,7 @@ export async function listRoomMembers(req, res, next) {
       io ? await getConnectedRoomUserIds(io, roomId) : [],
     );
     return res.status(200).json({
+      hostId: members.find((member) => member.role === "host")?.userId ?? null,
       members: members.map((member) => ({
         ...member,
         isConnected: connectedUserIds.has(member.userId),
@@ -233,6 +230,7 @@ export async function leaveRoom(req, res, next) {
       roomId: result.roomId,
       leftUserId: result.userId,
       presenterId: result.newPresenterId,
+      hostId: result.hostId,
     });
     const userRoom = getUserSocketRoom(result.userId);
     io.to(userRoom).emit("room:left", {
@@ -241,6 +239,12 @@ export async function leaveRoom(req, res, next) {
     });
     await io.in(userRoom).socketsLeave(result.roomId);
     await broadcastRoomParticipants(io, result.roomId);
+    if (result.newHostId) {
+      io.to(getUserSocketRoom(result.newHostId)).emit("room:host:updated", {
+        roomId: result.roomId,
+        hostId: result.hostId,
+      });
+    }
 
     return res.status(200).json({ room: result });
   } catch (error) {
@@ -267,7 +271,7 @@ export async function endRoom(req, res, next) {
         boardCopied: result.archivedUserIds.includes(userId),
       });
     }
-    io.in(result.roomId).socketsLeave(result.roomId);
+    await io.in(result.roomId).disconnectSockets(true);
 
     return res.status(200).json({ room: result });
   } catch (error) {

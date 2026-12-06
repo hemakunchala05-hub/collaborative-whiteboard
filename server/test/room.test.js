@@ -4,6 +4,7 @@ import mongoose from "mongoose";
 import {
   createRoom as createRoomController,
   listRoomMembers as listRoomMembersController,
+  approveRoomRequest as approveRoomRequestController,
   joinRoom,
   rejectRoomRequest as rejectRoomRequestController,
 } from "../src/controllers/roomController.js";
@@ -58,44 +59,23 @@ test("room creation stores the authenticated user as host and presenter", async 
   }
 });
 
-test("room creation joins the host's authenticated sockets to live updates", async () => {
+test("room creation does not join the host's dashboard socket to live updates", async () => {
   const previousCreate = Room.create;
   const userId = new mongoose.Types.ObjectId().toString();
   const roomId = new mongoose.Types.ObjectId();
-  let joinedRoom;
-  let participantEvent;
+  let ioRequested = false;
   let responseStatus;
   Room.create = async (values) => ({ _id: roomId, ...values });
-  const io = {
-    in(target) {
-      if (target === getUserSocketRoom(userId)) {
-        return {
-          socketsJoin(id) {
-            joinedRoom = id;
-          },
-        };
-      }
-      assert.equal(target, roomId.toString());
-      return {
-        async fetchSockets() {
-          return [{ data: { user: { id: userId } } }];
-        },
-      };
-    },
-    to(target) {
-      assert.equal(target, roomId.toString());
-      return {
-        emit(event, payload) {
-          participantEvent = { event, payload };
-        },
-      };
-    },
-  };
 
   try {
     await createRoomController(
       {
-        app: { get: () => io },
+        app: {
+          get() {
+            ioRequested = true;
+            return { in: () => assert.fail("room creation should not join live sockets") };
+          },
+        },
         body: { roomName: "Live session" },
         userId,
       },
@@ -112,13 +92,75 @@ test("room creation joins the host's authenticated sockets to live updates", asy
     );
 
     assert.equal(responseStatus, 201);
-    assert.equal(joinedRoom, roomId.toString());
-    assert.deepEqual(participantEvent, {
-      event: "room:participants:updated",
-      payload: { roomId: roomId.toString(), userIds: [userId] },
-    });
+    assert.equal(ioRequested, false);
   } finally {
     Room.create = previousCreate;
+  }
+});
+
+test("approved members are notified but do not join the room until opening its board", async () => {
+  const previousFindById = Room.findById;
+  const roomId = new mongoose.Types.ObjectId();
+  const hostId = new mongoose.Types.ObjectId().toString();
+  const participantId = new mongoose.Types.ObjectId().toString();
+  const participant = {
+    userId: new mongoose.Types.ObjectId(participantId),
+    role: "participant",
+    membershipStatus: "waiting",
+  };
+  const room = {
+    _id: roomId,
+    hostId: new mongoose.Types.ObjectId(hostId),
+    status: "active",
+    members: [participant],
+    pendingRequests: [{ userId: participant.userId, status: "waiting" }],
+    async save() {},
+  };
+  const events = [];
+  Room.findById = async () => room;
+  const io = {
+    in(target) {
+      assert.equal(target, roomId.toString());
+      return {
+        async fetchSockets() {
+          return [];
+        },
+      };
+    },
+    to(target) {
+      return {
+        emit(event, payload) {
+          events.push({ target, event, payload });
+        },
+      };
+    },
+  };
+
+  try {
+    await approveRoomRequestController(
+      {
+        app: { get: () => io },
+        params: { roomId: roomId.toString(), userId: participantId },
+        userId: hostId,
+      },
+      {
+        status(status) {
+          assert.equal(status, 200);
+          return this;
+        },
+        json() {},
+      },
+      (error) => {
+        assert.ifError(error);
+      },
+    );
+
+    assert.equal(participant.membershipStatus, "accepted");
+    assert.ok(events.some(({ target, event }) => (
+      target === getUserSocketRoom(participantId) && event === "room:accepted"
+    )));
+  } finally {
+    Room.findById = previousFindById;
   }
 });
 
@@ -643,6 +685,8 @@ test("presenter assignment stays separate from drawing permission", async () => 
 
 test("leaving removes the user's membership and returns the presenter badge to host", async () => {
   const previousFindById = Room.findById;
+  const previousBoardFindOne = Board.findOne;
+  const previousArchiveUpsert = PersonalBoard.findOneAndUpdate;
   const roomId = new mongoose.Types.ObjectId();
   const hostId = new mongoose.Types.ObjectId();
   const participantId = new mongoose.Types.ObjectId();
@@ -662,7 +706,15 @@ test("leaving removes the user's membership and returns the presenter badge to h
     pendingRequests: [{ userId: participantId }],
     async save() {},
   };
+  const snapshot = [{ id: "shape-1", type: "rectangle" }];
+  let archivedCopy;
   Room.findById = async () => room;
+  Board.findOne = () => ({
+    lean: async () => ({ objects: snapshot, thumbnail: null }),
+  });
+  PersonalBoard.findOneAndUpdate = async (filter, update) => {
+    archivedCopy = { filter, update };
+  };
 
   try {
     const result = await leaveRoomForUser(roomId.toString(), participantId.toString());
@@ -673,6 +725,112 @@ test("leaving removes the user's membership and returns the presenter badge to h
     assert.equal(room.presenterId.toString(), hostId.toString());
     assert.deepEqual(room.pendingRequests, []);
     assert.equal(result.newPresenterId, hostId.toString());
+    assert.deepEqual(archivedCopy.filter, {
+      ownerId: participantId,
+      archivedFromRoomId: roomId,
+    });
+    assert.deepEqual(archivedCopy.update.$set.objects, snapshot);
+  } finally {
+    Room.findById = previousFindById;
+    Board.findOne = previousBoardFindOne;
+    PersonalBoard.findOneAndUpdate = previousArchiveUpsert;
+  }
+});
+
+test("host can leave while the room stays active and another member presents", async () => {
+  const previousFindById = Room.findById;
+  const previousRandom = Math.random;
+  const previousBoardFindOne = Board.findOne;
+  const previousArchiveUpsert = PersonalBoard.findOneAndUpdate;
+  const roomId = new mongoose.Types.ObjectId();
+  const hostId = new mongoose.Types.ObjectId();
+  const participantId = new mongoose.Types.ObjectId();
+  const otherParticipantId = new mongoose.Types.ObjectId();
+  const host = {
+    userId: hostId,
+    role: "host",
+    membershipStatus: "accepted",
+    connectionStatus: "online",
+  };
+  const participant = {
+    userId: participantId,
+    role: "participant",
+    membershipStatus: "accepted",
+    connectionStatus: "online",
+  };
+  const otherParticipant = {
+    userId: otherParticipantId,
+    role: "participant",
+    membershipStatus: "accepted",
+    connectionStatus: "online",
+  };
+  const room = {
+    _id: roomId,
+    hostId,
+    presenterId: hostId,
+    status: "active",
+    members: [host, participant, otherParticipant],
+    pendingRequests: [],
+    async save() {},
+  };
+  Math.random = () => 0.99;
+  let archivedOwnerId;
+  Room.findById = async () => room;
+  Board.findOne = () => ({
+    lean: async () => ({ objects: [], thumbnail: null }),
+  });
+  PersonalBoard.findOneAndUpdate = async (filter) => {
+    archivedOwnerId = filter.ownerId.toString();
+  };
+
+  try {
+    const result = await leaveRoomForUser(roomId.toString(), hostId.toString());
+
+    assert.equal(room.status, "active");
+    assert.equal(host.membershipStatus, "left");
+    assert.equal(host.connectionStatus, "offline");
+    assert.equal(room.hostId.toString(), otherParticipantId.toString());
+    assert.equal(host.role, "participant");
+    assert.equal(participant.role, "participant");
+    assert.equal(otherParticipant.role, "host");
+    assert.equal(room.presenterId.toString(), otherParticipantId.toString());
+    assert.equal(result.newPresenterId, otherParticipantId.toString());
+    assert.equal(result.newHostId, otherParticipantId.toString());
+    assert.equal(result.hostId, otherParticipantId.toString());
+    assert.equal(archivedOwnerId, hostId.toString());
+  } finally {
+    Room.findById = previousFindById;
+    Math.random = previousRandom;
+    Board.findOne = previousBoardFindOne;
+    PersonalBoard.findOneAndUpdate = previousArchiveUpsert;
+  }
+});
+
+test("a host who has left cannot continue using host controls", async () => {
+  const previousFindById = Room.findById;
+  const roomId = new mongoose.Types.ObjectId();
+  const hostId = new mongoose.Types.ObjectId();
+  Room.findById = async () => ({
+    _id: roomId,
+    hostId,
+    status: "active",
+    members: [{
+      userId: hostId,
+      role: "host",
+      membershipStatus: "left",
+    }],
+    async save() {},
+  });
+
+  try {
+    await assert.rejects(
+      renameRoomForHost(roomId.toString(), hostId.toString(), "Changed"),
+      (error) => {
+        assert.equal(error.statusCode, 403);
+        assert.equal(error.code, "HOST_REQUIRED");
+        return true;
+      },
+    );
   } finally {
     Room.findById = previousFindById;
   }
@@ -684,9 +842,11 @@ test("ending a room archives a personal copy for retained members and removes sh
   const previousBoardFindOne = Board.findOne;
   const previousBoardDeleteOne = Board.deleteOne;
   const previousArchiveUpsert = PersonalBoard.findOneAndUpdate;
+  const previousArchiveFind = PersonalBoard.find;
   const roomId = new mongoose.Types.ObjectId();
   const hostId = new mongoose.Types.ObjectId();
   const participantId = new mongoose.Types.ObjectId();
+  const leftId = new mongoose.Types.ObjectId();
   const waitingId = new mongoose.Types.ObjectId();
   const room = {
     _id: roomId,
@@ -695,6 +855,7 @@ test("ending a room archives a personal copy for retained members and removes sh
     members: [
       { userId: hostId, membershipStatus: "accepted", connectionStatus: "online" },
       { userId: participantId, membershipStatus: "accepted", connectionStatus: "online" },
+      { userId: leftId, membershipStatus: "left", connectionStatus: "offline" },
       { userId: waitingId, membershipStatus: "waiting", connectionStatus: "online" },
     ],
     pendingRequests: [{ userId: waitingId }],
@@ -721,6 +882,19 @@ test("ending a room archives a personal copy for retained members and removes sh
   PersonalBoard.findOneAndUpdate = async (filter, update, options) => {
     archivedCopies.push({ filter, update, options });
   };
+  PersonalBoard.find = (filter) => {
+    assert.deepEqual(filter, { archivedFromRoomId: roomId });
+    return {
+      select(fields) {
+        assert.equal(fields, "ownerId");
+        return this;
+      },
+      lean: async () => [
+        { ownerId: hostId },
+        { ownerId: participantId },
+      ],
+    };
+  };
 
   try {
     const result = await endRoomForUser(roomId.toString(), hostId.toString());
@@ -728,6 +902,7 @@ test("ending a room archives a personal copy for retained members and removes sh
     assert.equal(result.status, "ended");
     assert.ok(result.userIds.includes(hostId.toString()));
     assert.ok(result.userIds.includes(participantId.toString()));
+    assert.ok(result.userIds.includes(leftId.toString()));
     assert.ok(result.userIds.includes(waitingId.toString()));
     assert.deepEqual(
       result.archivedUserIds.sort(),
@@ -739,7 +914,7 @@ test("ending a room archives a personal copy for retained members and removes sh
       [hostId.toString(), participantId.toString()].sort(),
     );
     assert.ok(archivedCopies.every(({ update }) =>
-      update.$setOnInsert.objects === boardObjects,
+      update.$set.objects === boardObjects,
     ));
     assert.equal(roomDeleted, true);
     assert.equal(boardDeleted, true);
@@ -749,6 +924,7 @@ test("ending a room archives a personal copy for retained members and removes sh
     Board.findOne = previousBoardFindOne;
     Board.deleteOne = previousBoardDeleteOne;
     PersonalBoard.findOneAndUpdate = previousArchiveUpsert;
+    PersonalBoard.find = previousArchiveFind;
   }
 });
 

@@ -211,7 +211,7 @@ test("room history contains accepted rooms and their board previews", async () =
       members: {
         $elemMatch: {
           userId,
-          membershipStatus: { $in: ["accepted", "left"] },
+          membershipStatus: "accepted",
         },
       },
     });
@@ -243,7 +243,7 @@ test("room history contains accepted rooms and their board previews", async () =
   }
 });
 
-test("members who left can still open the active room board read-only", async () => {
+test("members who left cannot reopen the active room board", async () => {
   const previousFindById = Room.findById;
   const previousFindOne = Board.findOne;
   const roomId = new mongoose.Types.ObjectId();
@@ -257,69 +257,43 @@ test("members who left can still open the active room board read-only", async ()
   });
   room.members[0].membershipStatus = "left";
   Room.findById = () => ({ lean: async () => room });
-  Board.findOne = () => ({
-    lean: async () => ({
-      objects: [{ id: "shared-shape", type: "rectangle" }],
-      version: 3,
-    }),
-  });
+  Board.findOne = () => assert.fail("left members should use their private archive");
 
   try {
-    const result = await getRoomBoard(roomId.toString(), userId.toString());
-
-    assert.equal(result.room.membershipStatus, "left");
-    assert.equal(result.room.canDraw, false);
-    assert.equal(result.board.version, 3);
+    await assert.rejects(
+      getRoomBoard(roomId.toString(), userId.toString()),
+      (error) => {
+        assert.equal(error.statusCode, 403);
+        assert.equal(error.code, "ROOM_MEMBERSHIP_REQUIRED");
+        return true;
+      },
+    );
   } finally {
     Room.findById = previousFindById;
     Board.findOne = previousFindOne;
   }
 });
 
-test("members who left still see their room in Recent boards", async () => {
+test("members who left see their private archive instead of the active room", async () => {
   const previousFind = Room.find;
   const previousBoardFind = Board.find;
-  const roomId = new mongoose.Types.ObjectId();
-  const hostId = new mongoose.Types.ObjectId();
   const userId = new mongoose.Types.ObjectId();
-  const room = {
-    _id: roomId,
-    hostId,
-    roomCode: "ABC123",
-    roomName: "Planning board",
-    status: "active",
-    createdAt: new Date(),
-    permissions: { allowAllToDraw: true },
-    members: [{
-      userId,
-      role: "participant",
-      membershipStatus: "left",
-      canDraw: true,
-    }],
-  };
   Room.find = (filter) => {
     assert.deepEqual(filter, {
       members: {
         $elemMatch: {
           userId,
-          membershipStatus: { $in: ["accepted", "left"] },
+          membershipStatus: "accepted",
         },
       },
     });
-    return { lean: async () => [room] };
+    return { lean: async () => [] };
   };
-  Board.find = () => ({
-    select() {
-      return this;
-    },
-    lean: async () => [],
-  });
+  Board.find = () => assert.fail("no active rooms should be returned");
 
   try {
     const rooms = await listRoomsForUser(userId.toString());
-    assert.equal(rooms.length, 1);
-    assert.equal(rooms[0].membershipStatus, "left");
-    assert.equal(rooms[0].canDraw, false);
+    assert.deepEqual(rooms, []);
   } finally {
     Room.find = previousFind;
     Board.find = previousBoardFind;
@@ -520,6 +494,31 @@ test("board-save validation rejects invalid image sources and malformed strokes"
       thumbnail: "data:image/jpeg;base64,ZmFrZQ==",
       expectedVersion: 0,
     },
+    {
+      objects: [{
+        id: "connector-1",
+        type: "connector",
+        sourceShapeId: "shape-a",
+        targetShapeId: "shape-b",
+        sourceAnchor: { x: 1.1, y: 0.5 },
+      }],
+      thumbnail: "data:image/jpeg;base64,ZmFrZQ==",
+      expectedVersion: 0,
+    },
+    {
+      objects: [{
+        id: "text-1",
+        type: "text",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 50,
+        text: "Text",
+        boxShape: "hexagon",
+      }],
+      thumbnail: "data:image/jpeg;base64,ZmFrZQ==",
+      expectedVersion: 0,
+    },
   ];
 
   for (const body of invalidBodies) {
@@ -570,8 +569,20 @@ test("board-save validation accepts tap strokes and tall local images", () => {
         type: "connector",
         sourceShapeId: "shape-a",
         targetShapeId: "shape-b",
+        sourceAnchor: { x: 0.35, y: 0 },
+        targetAnchor: { x: 1, y: 0.62 },
         route: "elbow",
         arrowStyle: "end",
+      },
+      {
+        id: "ellipse-text",
+        type: "text",
+        x: 10,
+        y: 10,
+        width: 100,
+        height: 50,
+        text: "Text",
+        boxShape: "ellipse",
       },
     ],
     thumbnail: "data:image/jpeg;base64,ZmFrZQ==",

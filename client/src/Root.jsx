@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createPersonalBoard,
   createRoom,
@@ -15,7 +15,13 @@ import {
   register,
   renameRoom,
 } from "./services/authService.js";
-import { connectSocket, disconnectSocket, getSocket } from "./services/socketService.js";
+import {
+  connectSocket,
+  disconnectSocket,
+  getSocket,
+  joinSocketRoom,
+  leaveSocketRoom,
+} from "./services/socketService.js";
 import Whiteboard from "./App.jsx";
 
 function AuthScreen({ onLogin, initialError }) {
@@ -133,6 +139,11 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
   const [roomAction, setRoomAction] = useState("join");
   const [boardToDelete, setBoardToDelete] = useState(null);
   const [deletingBoard, setDeletingBoard] = useState(false);
+  const activeMeeting = !loading && recentBoards.find((board) => (
+    board.boardType === "room" &&
+    board.status === "active" &&
+    board.membershipStatus === "accepted"
+  ));
 
   const loadBoards = useCallback(async () => {
     setLoading(true);
@@ -174,9 +185,14 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
       void loadBoards();
       setNotice(boardCopied
         ? "The session ended. Your personal board copy is available in Recent boards."
-        : "The session ended before your access request was approved.");
+        : "The meeting ended.");
     };
     const handleRenamed = () => {
+      void loadBoards();
+    };
+    const handleHostUpdated = ({ hostId }) => {
+      if (hostId !== user.id) return;
+      setNotice("You are now the host of an active meeting.");
       void loadBoards();
     };
     socket.on("room:request", handleRequest);
@@ -184,14 +200,16 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
     socket.on("room:rejected", handleRejected);
     socket.on("room:ended", handleEnded);
     socket.on("room:renamed", handleRenamed);
+    socket.on("room:host:updated", handleHostUpdated);
     return () => {
       socket.off("room:request", handleRequest);
       socket.off("room:accepted", handleAccepted);
       socket.off("room:rejected", handleRejected);
       socket.off("room:ended", handleEnded);
       socket.off("room:renamed", handleRenamed);
+      socket.off("room:host:updated", handleHostUpdated);
     };
-  }, [loadBoards]);
+  }, [loadBoards, user.id]);
 
   const handleCreatePersonalBoard = async (event) => {
     event.preventDefault();
@@ -206,7 +224,7 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
     try {
       const result = await createPersonalBoard(token, boardName);
       setPersonalBoardName("");
-      onOpen({ ...result.board, boardType: "personal" });
+      await onOpen({ ...result.board, boardType: "personal" });
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -222,7 +240,7 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
     try {
       const result = await createRoom(token, roomName.trim() || undefined);
       setRoomName("");
-      onOpen({
+      await onOpen({
         ...result.room,
         boardType: "room",
         status: "active",
@@ -249,7 +267,35 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
         return;
       }
       await loadBoards();
-      onOpen({ ...result.room, boardType: "room", status: "active" });
+      await onOpen({ ...result.room, boardType: "room", status: "active" });
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleOpenBoard = async (board) => {
+    setError("");
+    try {
+      await onOpen(board);
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  };
+
+  const handleLeaveActiveMeeting = async () => {
+    if (!activeMeeting || busy) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await leaveRoom(token, activeMeeting.roomId);
+      disconnectSocket();
+      setNotice(activeMeeting.role === "host"
+        ? "You left the meeting. It will remain active for everyone else."
+        : "You left the meeting.");
+      await loadBoards();
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -405,7 +451,7 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
           <div className="board-history__heading">
             <div>
               <h2 id="history-heading">Recent boards</h2>
-              <p>Your private boards and rooms you host or have joined.</p>
+              <p>Your private boards, meeting archives, and active rooms.</p>
             </div>
             <button className="quiet-button" type="button" onClick={loadBoards} disabled={loading}>
               {loading ? "Refreshing…" : "Refresh"}
@@ -430,7 +476,7 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
                     <button
                       className="board-card__preview"
                       type="button"
-                      onClick={() => onOpen(board)}
+                      onClick={() => void handleOpenBoard(board)}
                       aria-label={`Open ${boardName}`}
                     >
                       {board.thumbnail ? (
@@ -439,7 +485,9 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
                         <span className="board-card__blank" aria-hidden="true">W</span>
                       )}
                       {isPersonal ? (
-                        <span className="room-status room-status--personal">Personal</span>
+                        <span className="room-status room-status--personal">
+                          {board.archivedFromRoomId ? "Meeting archive" : "Personal"}
+                        </span>
                       ) : (
                         <span className={`room-status room-status--${board.status}`}>
                           {board.status === "ended" ? "Ended" : "Active"}
@@ -450,7 +498,9 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
                       <div className="board-card__title-row">
                         <h3 title={boardName}>{boardName}</h3>
                         <span className="board-card__role">
-                          {isPersonal ? "Personal" : board.membershipStatus === "left" ? "left room" : board.role}
+                          {isPersonal
+                            ? board.archivedFromRoomId ? "Read-only archive" : "Personal"
+                            : board.role}
                         </span>
                       </div>
                       <p>{formatUpdatedAt(board.updatedAt)}</p>
@@ -461,7 +511,7 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
                         <button
                           className="primary-button"
                           type="button"
-                          onClick={() => onOpen(board)}
+                          onClick={() => void handleOpenBoard(board)}
                         >
                           Open board
                         </button>
@@ -481,7 +531,7 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
                           title={!isPersonal && board.status === "active" ? "End the room before deleting its board." : "Delete this board"}
                           onClick={() => setBoardToDelete(board)}
                         >
-                          Delete board
+                          {isPersonal && board.archivedFromRoomId ? "Delete archive" : "Delete board"}
                         </button>
                       </div>
                     </div>
@@ -530,6 +580,43 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
           </section>
         </div>
       )}
+      {activeMeeting && (
+        <div className="delete-board-overlay">
+          <section
+            className="delete-board-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="resume-meeting-title"
+            aria-describedby="resume-meeting-description"
+          >
+            <p className="eyebrow">Active meeting</p>
+            <h2 id="resume-meeting-title">Stay in this meeting?</h2>
+            <p id="resume-meeting-description">
+              You are about to leave “{activeMeeting.roomName}”. Choose whether to leave it or stay in the meeting.
+              {activeMeeting.role === "host" && " If other participants remain, host controls will pass to one of them and the meeting will continue."}
+            </p>
+            {error && <p className="form-message form-message--error" role="alert">{error}</p>}
+            <div className="delete-board-dialog__actions">
+              <button
+                className="quiet-button"
+                type="button"
+                disabled={busy}
+                onClick={() => void handleLeaveActiveMeeting()}
+              >
+                {busy ? "Leaving…" : "Leave meeting"}
+              </button>
+              <button
+                className="primary-button"
+                type="button"
+                disabled={busy}
+                onClick={() => void handleOpenBoard(activeMeeting)}
+              >
+                Stay in meeting
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </main>
   );
 }
@@ -537,6 +624,7 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
 export default function Root() {
   const [session, setSession] = useState(null);
   const [currentRoom, setCurrentRoom] = useState(null);
+  const currentRoomRef = useRef(currentRoom);
   const [currentPersonalBoard, setCurrentPersonalBoard] = useState(null);
   const [loadingSession, setLoadingSession] = useState(true);
   const [initialError, setInitialError] = useState("");
@@ -557,17 +645,39 @@ export default function Root() {
   }, []);
 
   useEffect(() => {
+    currentRoomRef.current = currentRoom;
+  }, [currentRoom]);
+
+  useEffect(() => {
     if (!session?.token || currentPersonalBoard) {
       disconnectSocket();
       return undefined;
     }
     connectSocket(session.token);
-    return () => disconnectSocket();
+    const handlePageHide = () => disconnectSocket();
+    const handlePageShow = (event) => {
+      if (!event.persisted) return;
+      connectSocket(session.token);
+      const room = currentRoomRef.current;
+      if (room?.status === "active" && room.membershipStatus === "accepted") {
+        joinSocketRoom(room.roomId).catch((error) => {
+          setInitialError(`Could not reconnect to the live room. ${error.message}`);
+        });
+      }
+    };
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("pageshow", handlePageShow);
+    return () => {
+      window.removeEventListener("pagehide", handlePageHide);
+      window.removeEventListener("pageshow", handlePageShow);
+      disconnectSocket();
+    };
   }, [currentPersonalBoard?.boardId, session?.token]);
 
   useEffect(() => {
     const socket = getSocket();
     const handleEnded = ({ roomId }) => {
+      leaveSocketRoom(roomId);
       setCurrentRoom((current) => current?.roomId === roomId ? null : current);
     };
     const handleRenamed = ({ roomId, roomName }) => {
@@ -607,16 +717,17 @@ export default function Root() {
   const handleEndRoom = useCallback(async () => {
     if (!currentRoom) return;
     await endMeeting(session.token, currentRoom.roomId);
+    leaveSocketRoom(currentRoom.roomId);
     setCurrentRoom(null);
   }, [currentRoom, session]);
 
   const handleLeaveRoom = useCallback(async () => {
     if (
       !currentRoom ||
-      currentRoom.role === "host" ||
       currentRoom.membershipStatus === "left"
     ) return;
     await leaveRoom(session.token, currentRoom.roomId);
+    disconnectSocket();
   }, [currentRoom, session]);
 
   const handleLogout = async () => {
@@ -644,7 +755,10 @@ export default function Root() {
         token={session.token}
         currentUserId={session.user.id}
         room={currentRoom}
-        onBack={() => setCurrentRoom(null)}
+        onBack={() => {
+          leaveSocketRoom(currentRoom.roomId);
+          setCurrentRoom(null);
+        }}
         onRoomUpdate={updateCurrentRoom}
         onRename={handleRename}
         onEndRoom={handleEndRoom}
@@ -666,9 +780,12 @@ export default function Root() {
     <RoomDashboard
       token={session.token}
       user={session.user}
-      onOpen={(board) => {
+      onOpen={async (board) => {
         if (board.boardType === "personal") setCurrentPersonalBoard(board);
-        else setCurrentRoom(board);
+        else {
+          await joinSocketRoom(board.roomId);
+          setCurrentRoom(board);
+        }
       }}
       onLogout={handleLogout}
     />

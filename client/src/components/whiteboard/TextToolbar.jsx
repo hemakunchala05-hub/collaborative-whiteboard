@@ -4,6 +4,7 @@ import {
   AlignRight,
   Bold,
   Italic,
+  Trash2,
   Underline,
 } from "lucide-react";
 
@@ -16,7 +17,7 @@ const FONTS = [
   "Trebuchet MS",
 ];
 
-export default function TextToolbar({ object, onChange }) {
+export default function TextToolbar({ object, onChange, onDelete }) {
   if (!object) return null;
 
   return (
@@ -34,6 +35,21 @@ export default function TextToolbar({ object, onChange }) {
           </option>
         ))}
       </select>
+
+      <label className="property-control">
+        <span>Box</span>
+        <select
+          value={object.boxShape ?? "roundedRect"}
+          aria-label="Text box shape"
+          onChange={(event) => onChange({ boxShape: event.target.value })}
+        >
+          <option value="rectangle">Rectangle</option>
+          <option value="roundedRect">Rounded</option>
+          <option value="ellipse">Ellipse</option>
+          <option value="triangle">Triangle</option>
+          <option value="diamond">Diamond</option>
+        </select>
+      </label>
 
       <label className="property-control property-control--number">
         <span>Size</span>
@@ -131,6 +147,16 @@ export default function TextToolbar({ object, onChange }) {
           onChange={(event) => onChange({ opacity: Number(event.target.value) / 100 })}
         />
       </label>
+
+      <button
+        className="property-icon-button property-icon-button--danger"
+        type="button"
+        title="Delete text box"
+        aria-label="Delete text box"
+        onClick={onDelete}
+      >
+        <Trash2 size={17} />
+      </button>
     </div>
   );
 }
