@@ -22,7 +22,7 @@ const tools = [
   { id: "connector", label: "Connector", icon: Route, available: true, hint: "connect two shapes" },
   { id: "shapes", label: "Shapes", icon: Shapes, available: true, hint: "draw a shape" },
   { id: "text", label: "Text", icon: TextCursorInput, available: true, shortcut: "T" },
-  { id: "sticky", label: "Sticky note", icon: StickyNote, available: false },
+  { id: "sticky", label: "Sticky note", icon: StickyNote, available: true, shortcut: "N" },
   { id: "image", label: "Image", icon: Image, available: true },
 ];
 

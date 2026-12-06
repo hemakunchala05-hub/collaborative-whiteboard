@@ -519,6 +519,32 @@ test("board-save validation rejects invalid image sources and malformed strokes"
       thumbnail: "data:image/jpeg;base64,ZmFrZQ==",
       expectedVersion: 0,
     },
+    {
+      objects: [{
+        id: "sticky-1",
+        type: "sticky",
+        x: 10,
+        y: 20,
+        width: 220,
+        height: 180,
+      }],
+      thumbnail: "data:image/jpeg;base64,ZmFrZQ==",
+      expectedVersion: 0,
+    },
+    {
+      objects: [{
+        id: "sticky-opacity",
+        type: "sticky",
+        x: 10,
+        y: 20,
+        width: 220,
+        height: 180,
+        text: "Opacity must stay in range",
+        backgroundOpacity: 1.2,
+      }],
+      thumbnail: "data:image/jpeg;base64,ZmFrZQ==",
+      expectedVersion: 0,
+    },
   ];
 
   for (const body of invalidBodies) {
@@ -583,6 +609,18 @@ test("board-save validation accepts tap strokes and tall local images", () => {
         height: 50,
         text: "Text",
         boxShape: "ellipse",
+      },
+      {
+        id: "sticky-note",
+        type: "sticky",
+        x: 30,
+        y: 40,
+        width: 220,
+        height: 180,
+        text: "Remember the next steps",
+        background: "#fff2a8",
+        backgroundOpacity: 0.72,
+        textColor: "#40351b",
       },
     ],
     thumbnail: "data:image/jpeg;base64,ZmFrZQ==",

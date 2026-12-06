@@ -11,6 +11,7 @@ import {
 import Board from "../src/models/Board.js";
 import PersonalBoard from "../src/models/PersonalBoard.js";
 import Room from "../src/models/Room.js";
+import RoomMessage from "../src/models/RoomMessage.js";
 import { getUserSocketRoom } from "../src/sockets/index.js";
 import {
   acceptRoomRequest,
@@ -839,6 +840,7 @@ test("a host who has left cannot continue using host controls", async () => {
 test("ending a room archives a personal copy for retained members and removes shared data", async () => {
   const previousFindById = Room.findById;
   const previousRoomDeleteOne = Room.deleteOne;
+  const previousRoomMessageDeleteMany = RoomMessage.deleteMany;
   const previousBoardFindOne = Board.findOne;
   const previousBoardDeleteOne = Board.deleteOne;
   const previousArchiveUpsert = PersonalBoard.findOneAndUpdate;
@@ -864,6 +866,7 @@ test("ending a room archives a personal copy for retained members and removes sh
   const archivedCopies = [];
   let roomDeleted = false;
   let boardDeleted = false;
+  let roomMessagesDeleted = false;
   Room.findById = async () => room;
   Room.deleteOne = async (filter) => {
     assert.deepEqual(filter, { _id: roomId });
@@ -878,6 +881,10 @@ test("ending a room archives a personal copy for retained members and removes sh
   Board.deleteOne = async (filter) => {
     assert.deepEqual(filter, { roomId });
     boardDeleted = true;
+  };
+  RoomMessage.deleteMany = async (filter) => {
+    assert.deepEqual(filter, { roomId });
+    roomMessagesDeleted = true;
   };
   PersonalBoard.findOneAndUpdate = async (filter, update, options) => {
     archivedCopies.push({ filter, update, options });
@@ -918,9 +925,11 @@ test("ending a room archives a personal copy for retained members and removes sh
     ));
     assert.equal(roomDeleted, true);
     assert.equal(boardDeleted, true);
+    assert.equal(roomMessagesDeleted, true);
   } finally {
     Room.findById = previousFindById;
     Room.deleteOne = previousRoomDeleteOne;
+    RoomMessage.deleteMany = previousRoomMessageDeleteMany;
     Board.findOne = previousBoardFindOne;
     Board.deleteOne = previousBoardDeleteOne;
     PersonalBoard.findOneAndUpdate = previousArchiveUpsert;

@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import Room from "../models/Room.js";
+import RoomMessage from "../models/RoomMessage.js";
 import ApiError from "../utils/ApiError.js";
 
 export function normalizeLaserStroke(stroke) {
@@ -66,6 +67,122 @@ export async function canSendRoomLaser(socket, roomId) {
   const allowed = await pendingAccess;
   socket.data.laserRoomAccess.set(roomId, {
     expiresAt: Date.now() + 1000,
+    allowed,
+  });
+  return allowed;
+}
+
+export function normalizePresenterCursor(cursor) {
+  if (
+    !cursor ||
+    !Number.isFinite(cursor.x) ||
+    !Number.isFinite(cursor.y) ||
+    Math.abs(cursor.x) > 10_000_000 ||
+    Math.abs(cursor.y) > 10_000_000
+  ) return null;
+
+  return { x: cursor.x, y: cursor.y };
+}
+
+export function normalizeRoomChatText(value) {
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  return text.length > 0 && text.length <= 2000 ? text : null;
+}
+
+async function getRoomChatContext(roomId, userId) {
+  const room = await Room.findOne({
+    _id: roomId,
+    status: "active",
+    members: {
+      $elemMatch: {
+        userId,
+        membershipStatus: "accepted",
+      },
+    },
+  })
+    .select("members.userId members.membershipStatus")
+    .lean();
+
+  if (!room) return null;
+  const members = room.members.map((member) => ({
+    userId: member.userId.toString(),
+    membershipStatus: member.membershipStatus,
+  }));
+  return members.some((member) =>
+    member.userId === userId && member.membershipStatus === "accepted",
+  )
+    ? members
+    : null;
+}
+
+function isAcceptedRoomChatRecipient(members, recipientId, senderId) {
+  return Boolean(
+    recipientId &&
+    recipientId !== senderId &&
+    members?.some((member) =>
+      member.userId === recipientId && member.membershipStatus === "accepted",
+    ),
+  );
+}
+
+function roomChatFailure(code, error) {
+  return { ok: false, code, error };
+}
+
+function toRoomChatMessage(message, roomId) {
+  return {
+    id: message._id.toString(),
+    roomId,
+    senderId: message.senderId.toString(),
+    recipientId: message.recipientId?.toString() ?? null,
+    text: message.text,
+    createdAt: message.createdAt.toISOString(),
+  };
+}
+
+export async function canSendPresenterCursor(socket, roomId) {
+  socket.data ??= {};
+  socket.data.presenterCursorAccess ??= new Map();
+  const cached = socket.data.presenterCursorAccess.get(roomId);
+  if (cached?.expiresAt > Date.now()) {
+    return cached.promise ?? cached.allowed;
+  }
+
+  const userId = socket.data.user.id;
+  const pendingAccess = Room.findOne({
+    _id: roomId,
+    status: "active",
+    presenterId: userId,
+    members: {
+      $elemMatch: {
+        userId,
+        membershipStatus: "accepted",
+      },
+    },
+  })
+    .select("hostId presenterId permissions.allowAllToDraw members.userId members.canDraw members.membershipStatus")
+    .lean()
+    .then((room) => {
+      const member = room?.members.find(
+        (candidate) => candidate.userId.toString() === userId,
+      );
+      return Boolean(
+        room &&
+        member?.membershipStatus === "accepted" &&
+        (room.hostId.toString() === userId ||
+          member.canDraw === true ||
+          room.permissions?.allowAllToDraw === true),
+      );
+    });
+
+  socket.data.presenterCursorAccess.set(roomId, {
+    expiresAt: Date.now() + 300,
+    promise: pendingAccess,
+  });
+  const allowed = await pendingAccess;
+  socket.data.presenterCursorAccess.set(roomId, {
+    expiresAt: Date.now() + 300,
     allowed,
   });
   return allowed;
@@ -189,6 +306,324 @@ export default function registerSocketHandlers(io) {
           error: "Unable to leave the live room",
         });
       }
+    });
+
+    socket.on("room:chat:history", async (payload, acknowledge) => {
+      const respond = typeof acknowledge === "function" ? acknowledge : () => {};
+      if (!mongoose.isValidObjectId(payload?.roomId)) {
+        respond(roomChatFailure("INVALID_ROOM_ID", "Invalid room ID"));
+        return;
+      }
+      const roomId = new mongoose.Types.ObjectId(payload.roomId).toString();
+      const userId = socket.data.user.id;
+      const recipientId = payload.recipientId == null
+        ? null
+        : mongoose.isValidObjectId(payload.recipientId)
+          ? new mongoose.Types.ObjectId(payload.recipientId).toString()
+          : undefined;
+      if (recipientId === undefined) {
+        respond(roomChatFailure("CHAT_RECIPIENT_INVALID", "Invalid chat recipient"));
+        return;
+      }
+      if (!socket.rooms.has(roomId)) {
+        respond(roomChatFailure(
+          "ROOM_MEMBERSHIP_REQUIRED",
+          "Join the active room to view its chat",
+        ));
+        return;
+      }
+
+      try {
+        const members = await getRoomChatContext(roomId, userId);
+        if (!members) {
+          respond(roomChatFailure(
+            "ROOM_MEMBERSHIP_REQUIRED",
+            "Accepted room membership is required",
+          ));
+          return;
+        }
+        if (
+          recipientId &&
+          !isAcceptedRoomChatRecipient(members, recipientId, userId)
+        ) {
+          respond(roomChatFailure(
+            "CHAT_RECIPIENT_INVALID",
+            "Choose another accepted member of this room",
+          ));
+          return;
+        }
+
+        const filter = recipientId
+          ? {
+              roomId,
+              $or: [
+                { senderId: userId, recipientId },
+                { senderId: recipientId, recipientId: userId },
+              ],
+            }
+          : { roomId, recipientId: null };
+        const messages = await RoomMessage.find(filter)
+          .sort({ createdAt: -1, _id: -1 })
+          .limit(100)
+          .lean();
+        respond({
+          ok: true,
+          messages: messages.reverse().map((message) => (
+            toRoomChatMessage(message, roomId)
+          )),
+        });
+      } catch (error) {
+        console.error("Room chat history could not be loaded:", error);
+        respond(roomChatFailure("CHAT_UNAVAILABLE", "Chat history is unavailable"));
+      }
+    });
+
+    socket.on("room:chat:unread", async (payload, acknowledge) => {
+      const respond = typeof acknowledge === "function" ? acknowledge : () => {};
+      if (!mongoose.isValidObjectId(payload?.roomId)) {
+        respond(roomChatFailure("INVALID_ROOM_ID", "Invalid room ID"));
+        return;
+      }
+      const roomId = new mongoose.Types.ObjectId(payload.roomId).toString();
+      const userId = socket.data.user.id;
+      if (!socket.rooms.has(roomId)) {
+        respond(roomChatFailure(
+          "ROOM_MEMBERSHIP_REQUIRED",
+          "Join the active room to view chat notifications",
+        ));
+        return;
+      }
+
+      try {
+        const members = await getRoomChatContext(roomId, userId);
+        if (!members) {
+          respond(roomChatFailure(
+            "ROOM_MEMBERSHIP_REQUIRED",
+            "Accepted room membership is required",
+          ));
+          return;
+        }
+        const userObjectId = new mongoose.Types.ObjectId(userId);
+        const [roomUnreadCount, privateUnreadUserIds] = await Promise.all([
+          RoomMessage.countDocuments({
+            roomId,
+            recipientId: null,
+            senderId: { $ne: userId },
+            readBy: { $ne: userObjectId },
+          }),
+          RoomMessage.distinct("senderId", {
+            roomId,
+            recipientId: userId,
+            senderId: { $ne: userId },
+            readBy: { $ne: userObjectId },
+          }),
+        ]);
+        const acceptedUserIds = new Set(
+          members
+            .filter((member) => member.membershipStatus === "accepted")
+            .map((member) => member.userId),
+        );
+        respond({
+          ok: true,
+          roomUnread: roomUnreadCount > 0,
+          privateUnreadUserIds: privateUnreadUserIds
+            .map((senderId) => senderId.toString())
+            .filter((senderId) => acceptedUserIds.has(senderId)),
+        });
+      } catch (error) {
+        console.error("Room chat unread state could not be loaded:", error);
+        respond(roomChatFailure("CHAT_UNAVAILABLE", "Chat notifications are unavailable"));
+      }
+    });
+
+    socket.on("room:chat:read", async (payload, acknowledge) => {
+      const respond = typeof acknowledge === "function" ? acknowledge : () => {};
+      if (!mongoose.isValidObjectId(payload?.roomId)) {
+        respond(roomChatFailure("INVALID_ROOM_ID", "Invalid room ID"));
+        return;
+      }
+      const roomId = new mongoose.Types.ObjectId(payload.roomId).toString();
+      const userId = socket.data.user.id;
+      const recipientId = payload.recipientId == null
+        ? null
+        : mongoose.isValidObjectId(payload.recipientId)
+          ? new mongoose.Types.ObjectId(payload.recipientId).toString()
+          : undefined;
+      if (recipientId === undefined) {
+        respond(roomChatFailure("CHAT_RECIPIENT_INVALID", "Invalid chat recipient"));
+        return;
+      }
+      if (!socket.rooms.has(roomId)) {
+        respond(roomChatFailure(
+          "ROOM_MEMBERSHIP_REQUIRED",
+          "Join the active room to update chat notifications",
+        ));
+        return;
+      }
+
+      try {
+        const members = await getRoomChatContext(roomId, userId);
+        if (!members) {
+          respond(roomChatFailure(
+            "ROOM_MEMBERSHIP_REQUIRED",
+            "Accepted room membership is required",
+          ));
+          return;
+        }
+        if (
+          recipientId &&
+          !isAcceptedRoomChatRecipient(members, recipientId, userId)
+        ) {
+          respond(roomChatFailure(
+            "CHAT_RECIPIENT_INVALID",
+            "Choose another accepted member of this room",
+          ));
+          return;
+        }
+        const filter = recipientId
+          ? {
+              roomId,
+              senderId: recipientId,
+              recipientId: userId,
+              readBy: { $ne: new mongoose.Types.ObjectId(userId) },
+            }
+          : {
+              roomId,
+              recipientId: null,
+              senderId: { $ne: userId },
+              readBy: { $ne: new mongoose.Types.ObjectId(userId) },
+            };
+        await RoomMessage.updateMany(filter, {
+          $addToSet: { readBy: new mongoose.Types.ObjectId(userId) },
+        });
+        io.to(getUserSocketRoom(userId)).emit("room:chat:unread:updated", { roomId });
+        respond({ ok: true });
+      } catch (error) {
+        console.error("Room chat read state could not be updated:", error);
+        respond(roomChatFailure("CHAT_UNAVAILABLE", "Chat notifications could not be updated"));
+      }
+    });
+
+    socket.on("room:chat:send", async (payload, acknowledge) => {
+      const respond = typeof acknowledge === "function" ? acknowledge : () => {};
+      if (!mongoose.isValidObjectId(payload?.roomId)) {
+        respond(roomChatFailure("INVALID_ROOM_ID", "Invalid room ID"));
+        return;
+      }
+      const roomId = new mongoose.Types.ObjectId(payload.roomId).toString();
+      const userId = socket.data.user.id;
+      const text = normalizeRoomChatText(payload.text);
+      const recipientId = payload.recipientId == null
+        ? null
+        : mongoose.isValidObjectId(payload.recipientId)
+          ? new mongoose.Types.ObjectId(payload.recipientId).toString()
+          : undefined;
+      if (recipientId === undefined) {
+        respond(roomChatFailure("CHAT_RECIPIENT_INVALID", "Invalid chat recipient"));
+        return;
+      }
+      if (!text) {
+        respond(roomChatFailure(
+          "INVALID_CHAT_MESSAGE",
+          "Enter a message of 1 to 2000 characters",
+        ));
+        return;
+      }
+      if (!socket.rooms.has(roomId)) {
+        respond(roomChatFailure(
+          "ROOM_MEMBERSHIP_REQUIRED",
+          "Join the active room before sending a message",
+        ));
+        return;
+      }
+      const now = Date.now();
+      if (now - (socket.data.lastRoomChatMessageAt ?? 0) < 300) {
+        respond(roomChatFailure("CHAT_RATE_LIMITED", "Please wait before sending another message"));
+        return;
+      }
+      socket.data.lastRoomChatMessageAt = now;
+
+      try {
+        const members = await getRoomChatContext(roomId, userId);
+        if (!members) {
+          respond(roomChatFailure(
+            "ROOM_MEMBERSHIP_REQUIRED",
+            "Accepted room membership is required",
+          ));
+          return;
+        }
+        if (
+          recipientId &&
+          !isAcceptedRoomChatRecipient(members, recipientId, userId)
+        ) {
+          respond(roomChatFailure(
+            "CHAT_RECIPIENT_INVALID",
+            "Choose another accepted member of this room",
+          ));
+          return;
+        }
+
+        const savedMessage = await RoomMessage.create({
+          roomId,
+          senderId: userId,
+          recipientId,
+          text,
+          readBy: [userId],
+        });
+        const message = toRoomChatMessage(savedMessage, roomId);
+        if (recipientId) {
+          io.to(getUserSocketRoom(userId))
+            .to(getUserSocketRoom(recipientId))
+            .emit("room:chat:message", message);
+        } else {
+          io.to(roomId).emit("room:chat:message", message);
+        }
+        respond({ ok: true, message });
+      } catch (error) {
+        console.error("Room chat message could not be sent:", error);
+        respond(roomChatFailure("CHAT_UNAVAILABLE", "Message could not be sent"));
+      }
+    });
+
+    socket.on("room:presenter:cursor:update", async (payload) => {
+      if (!mongoose.isValidObjectId(payload?.roomId)) return;
+      const roomId = new mongoose.Types.ObjectId(payload.roomId).toString();
+      const cursor = normalizePresenterCursor(payload);
+      if (!cursor || !socket.rooms.has(roomId)) return;
+
+      const now = Date.now();
+      if (now - (socket.data.lastPresenterCursorUpdateAt ?? 0) < 50) return;
+      socket.data.lastPresenterCursorUpdateAt = now;
+      try {
+        if (!await canSendPresenterCursor(socket, roomId)) return;
+      } catch (error) {
+        console.error("Presenter cursor authorization failed:", error);
+        return;
+      }
+
+      io.to(roomId).except(socket.id).emit("room:presenter:cursor:update", {
+        roomId,
+        userId: socket.data.user.id,
+        ...cursor,
+      });
+    });
+
+    socket.on("room:presenter:cursor:end", async (payload) => {
+      if (!mongoose.isValidObjectId(payload?.roomId)) return;
+      const roomId = new mongoose.Types.ObjectId(payload.roomId).toString();
+      if (!socket.rooms.has(roomId)) return;
+
+      try {
+        if (!await canSendPresenterCursor(socket, roomId)) return;
+      } catch (error) {
+        console.error("Presenter cursor authorization failed:", error);
+        return;
+      }
+
+      io.to(roomId).except(socket.id).emit("room:presenter:cursor:end", {
+        roomId,
+        userId: socket.data.user.id,
+      });
     });
 
     socket.on("room:laser:update", async (payload) => {

@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import Board from "../models/Board.js";
 import PersonalBoard from "../models/PersonalBoard.js";
 import Room from "../models/Room.js";
+import RoomMessage from "../models/RoomMessage.js";
 import ApiError from "../utils/ApiError.js";
 
 function generateRoomCode() {
@@ -484,6 +485,7 @@ export async function endRoomForUser(roomId, hostId) {
     if (userId) userIds.add(userId);
   }
 
+  await RoomMessage.deleteMany({ roomId: room._id });
   await Board.deleteOne({ roomId: room._id });
   await Room.deleteOne({ _id: room._id });
 

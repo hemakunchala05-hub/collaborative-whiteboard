@@ -204,6 +204,10 @@ export async function updatePresenter(req, res, next) {
       req.userId,
       req.body.userId,
     );
+    io.to(presenter.roomId).emit("room:presenter:cursor:end", {
+      roomId: presenter.roomId,
+      userId: presenter.previousPresenterId,
+    });
     io.to(presenter.roomId).emit("room:members:updated", {
       roomId: presenter.roomId,
     });

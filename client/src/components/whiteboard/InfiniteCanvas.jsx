@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Crown } from "lucide-react";
 import {
   Circle,
   Ellipse,
@@ -8,6 +9,7 @@ import {
   Line,
   Rect,
   RegularPolygon,
+  Shape,
   Stage,
   Text,
   Transformer,
@@ -27,7 +29,36 @@ import { translateObjects } from "../../whiteboard/utils/objectMovement.js";
 const MIN_SCALE = 0.1;
 const MAX_SCALE = 4;
 const GRID_SIZE = 24;
-const CONNECTABLE_TYPES = ["rectangle", "roundedRect", "ellipse", "triangle", "diamond", "text"];
+const CONNECTABLE_TYPES = ["rectangle", "roundedRect", "ellipse", "triangle", "diamond", "text", "sticky"];
+
+function drawStickyNotePaper(context, shape) {
+  const width = shape.width();
+  const height = shape.height();
+
+  context.beginPath();
+  context.moveTo(7, 0);
+  context.lineTo(width - 7, 0);
+  context.quadraticCurveTo(width, 0, width, 7);
+  context.lineTo(width, height - 7);
+  context.quadraticCurveTo(width, height, width - 7, height);
+  context.lineTo(48, height);
+  context.quadraticCurveTo(22, height - 2, 13, height - 22);
+  context.lineTo(0, height - 47);
+  context.lineTo(0, 7);
+  context.quadraticCurveTo(0, 0, 7, 0);
+  context.closePath();
+  context.fillStrokeShape(shape);
+}
+
+function colorWithOpacity(color, opacity) {
+  const match = /^#([0-9a-f]{6})$/i.exec(color ?? "");
+  if (!match) return color;
+  const value = Number.parseInt(match[1], 16);
+  const red = (value >> 16) & 255;
+  const green = (value >> 8) & 255;
+  const blue = value & 255;
+  return `rgba(${red}, ${green}, ${blue}, ${Math.min(1, Math.max(0, opacity))})`;
+}
 
 function clampScale(scale) {
   return Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale));
@@ -106,6 +137,7 @@ function objectContainsPoint(object, point) {
 function CanvasImageObject({
   object,
   tool,
+  readOnly,
   nodeRefs,
   selectObject,
   updateObject,
@@ -138,7 +170,7 @@ function CanvasImageObject({
       width={object.width}
       height={object.height}
       rotation={object.rotation}
-      draggable={tool === "select" && !object.locked}
+      draggable={tool === "select" && !object.locked && !readOnly}
       onClick={(event) => selectObject(event, object)}
       onTap={(event) => selectObject(event, object)}
       onDragStart={(event) => startObjectDrag(object.id, event)}
@@ -210,6 +242,10 @@ export default function InfiniteCanvas({
   onLaserEnd,
   onImageError,
   objectNodeRefs,
+  readOnly = false,
+  presenterCursor,
+  onPresenterCursorUpdate,
+  onPresenterCursorEnd,
 }) {
   const containerRef = useRef(null);
   const stageRef = useRef(null);
@@ -260,8 +296,13 @@ export default function InfiniteCanvas({
   }, [selectedIds, objects]);
 
   useEffect(() => {
+    if (readOnly) setEditingId(null);
+  }, [readOnly]);
+
+  useEffect(() => {
     const handleKeyDown = (event) => {
       if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
+      if (readOnly && event.key !== "Escape") return;
       if ((event.key === "Delete" || event.key === "Backspace") && selectedIds.length > 0) {
         event.preventDefault();
         deleteSelected();
@@ -273,7 +314,7 @@ export default function InfiniteCanvas({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selectedIds, deleteSelected, setSelectedIds]);
+  }, [readOnly, selectedIds, deleteSelected, setSelectedIds]);
 
   const zoomAtPoint = (point, factor) => {
     const nextScale = clampScale(view.scale * factor);
@@ -410,6 +451,13 @@ export default function InfiniteCanvas({
     if (tool === "hand") return;
     const point = getWorldPoint(event);
     if (!point) return;
+    if (readOnly) {
+      if (event.target === event.target.getStage()) setSelectedIds([]);
+      return;
+    }
+    if (["pen", "highlighter", "laser", "shapes", "connector", "text", "sticky"].includes(tool)) {
+      onPresenterCursorUpdate?.(point);
+    }
     if (isShapeTool) {
       if (event.target !== event.target.getStage()) return;
       setDraft({
@@ -474,26 +522,28 @@ export default function InfiniteCanvas({
 
     if (event.target !== event.target.getStage()) return;
 
-    if (tool === "text") {
+    if (tool === "text" || tool === "sticky") {
+      const isStickyNote = tool === "sticky";
       const object = {
         id: crypto.randomUUID(),
-        type: "text",
-        boxShape: "roundedRect",
+        type: isStickyNote ? "sticky" : "text",
+        boxShape: isStickyNote ? "rectangle" : "roundedRect",
         x: point.x,
         y: point.y,
-        width: 240,
-        height: 48,
+        width: isStickyNote ? 220 : 240,
+        height: isStickyNote ? 180 : 48,
         text: "",
         fontFamily: "Inter",
-        fontSize: 24,
+        fontSize: isStickyNote ? 18 : 24,
         bold: false,
         italic: false,
         underline: false,
         align: "left",
-        textColor: "#17243b",
-        background: "#ffffff",
+        textColor: isStickyNote ? "#40351b" : "#17243b",
+        background: isStickyNote ? "#fff2a8" : "#ffffff",
+        ...(isStickyNote && { backgroundOpacity: 1 }),
         opacity: 1,
-        lineHeight: 1.2,
+        lineHeight: isStickyNote ? 1.3 : 1.2,
         locked: false,
         rotation: 0,
       };
@@ -507,9 +557,11 @@ export default function InfiniteCanvas({
   };
 
   const handleMouseMove = (event) => {
+    if (readOnly) return;
     if (draft || draftConnector) {
       const point = getWorldPoint(event);
       if (!point) return;
+      onPresenterCursorUpdate?.(point);
       if (draft) {
         setDraft((current) => ({
           ...current,
@@ -535,6 +587,7 @@ export default function InfiniteCanvas({
     if (draftStroke) {
       const point = getWorldPoint(event);
       if (!point) return;
+      onPresenterCursorUpdate?.(point);
       const nextStroke = {
         ...draftStroke,
         points: [...draftStroke.points, point.x, point.y],
@@ -564,6 +617,8 @@ export default function InfiniteCanvas({
   };
 
   const handleMouseUp = () => {
+    onPresenterCursorEnd?.();
+    if (readOnly) return;
     eraserActiveRef.current = false;
     lastEraserPointRef.current = null;
     if (draft) {
@@ -881,11 +936,30 @@ export default function InfiniteCanvas({
       {(() => {
         const editingObject = objects.find((object) => object.id === editingId);
         if (!editingObject) return null;
+        const isStickyNote = editingObject.type === "sticky";
+        const editorPadding = isStickyNote ? 22 * view.scale : 8;
         const style = {
           left: editingObject.x * view.scale + view.x,
           top: editingObject.y * view.scale + view.y,
-          width: Math.max(40, editingObject.width * view.scale),
-          minHeight: Math.max(20, editingObject.height * view.scale),
+          width: Math.max(
+            (isStickyNote ? 140 : 40) * view.scale,
+            editingObject.width * view.scale,
+          ),
+          minHeight: Math.max(
+            (isStickyNote ? 160 : 20) * view.scale,
+            editingObject.height * view.scale,
+          ),
+          boxSizing: "border-box",
+          padding: editorPadding,
+          border: isStickyNote ? "1px solid rgba(64, 53, 27, 0.18)" : undefined,
+          borderRadius: isStickyNote ? 3 : undefined,
+          backgroundColor: isStickyNote
+            ? colorWithOpacity(
+              editingObject.background,
+              editingObject.backgroundOpacity ?? 1,
+            )
+            : undefined,
+          boxShadow: isStickyNote ? "0 8px 18px rgba(32, 48, 78, 0.16)" : undefined,
           fontFamily: editingObject.fontFamily,
           fontSize: editingObject.fontSize * view.scale,
           fontStyle: editingObject.italic ? "italic" : "normal",
@@ -900,10 +974,14 @@ export default function InfiniteCanvas({
             className="text-edit-overlay"
             value={editingObject.text}
             style={style}
-            aria-label="Edit text"
+            aria-label={isStickyNote ? "Edit sticky note" : "Edit text"}
             autoFocus
             onChange={(event) => {
               const value = event.target.value;
+              onPresenterCursorUpdate?.({
+                x: editingObject.x,
+                y: editingObject.y,
+              });
               event.target.style.height = "auto";
               event.target.style.height = `${Math.max(
                 editingObject.fontSize * view.scale * 1.6,
@@ -912,12 +990,15 @@ export default function InfiniteCanvas({
               updateObject(editingObject.id, {
                 text: value,
                 height: Math.max(
-                  20,
+                  isStickyNote ? 160 : 20,
                   event.target.scrollHeight / view.scale,
                 ),
               });
             }}
-            onBlur={() => setEditingId(null)}
+            onBlur={() => {
+              setEditingId(null);
+              onPresenterCursorEnd?.();
+            }}
             onKeyDown={(event) => {
               if (event.key === "Escape" || ((event.metaKey || event.ctrlKey) && event.key === "Enter")) {
                 event.currentTarget.blur();
@@ -935,7 +1016,7 @@ export default function InfiniteCanvas({
         y={view.y}
         scaleX={view.scale}
         scaleY={view.scale}
-        draggable={tool === "hand"}
+        draggable={tool === "hand" && !readOnly}
         onWheel={handleWheel}
         onDragEnd={handleStageDragEnd}
         onMouseDown={handleMouseDown}
@@ -955,6 +1036,7 @@ export default function InfiniteCanvas({
                   key={object.id}
                   object={object}
                   tool={tool}
+                  readOnly={readOnly}
                   nodeRefs={objectNodeRefs}
                   selectObject={selectObject}
                   updateObject={updateObject}
@@ -994,8 +1076,9 @@ export default function InfiniteCanvas({
                 />
               );
             }
-            if (object.type === "text") {
-              const boxType = object.boxShape ?? "roundedRect";
+            if (object.type === "text" || object.type === "sticky") {
+              const isStickyNote = object.type === "sticky";
+              const boxType = isStickyNote ? "rectangle" : object.boxShape ?? "roundedRect";
               const centeredText = ["ellipse", "triangle", "diamond"].includes(boxType);
               return (
                 <Group
@@ -1009,18 +1092,22 @@ export default function InfiniteCanvas({
                   width={object.width}
                   height={object.height}
                   rotation={object.rotation}
-                  draggable={tool === "select" && !object.locked}
+                  draggable={tool === "select" && !object.locked && !readOnly}
                   onClick={(event) => selectObject(event, object)}
                   onTap={(event) => selectObject(event, object)}
                   onDblClick={(event) => {
+                    if (readOnly) return;
                     event.cancelBubble = true;
                     setEditingId(object.id);
                     setSelectedIds([object.id]);
+                    onPresenterCursorUpdate?.({ x: object.x, y: object.y });
                   }}
                   onDblTap={(event) => {
+                    if (readOnly) return;
                     event.cancelBubble = true;
                     setEditingId(object.id);
                     setSelectedIds([object.id]);
+                    onPresenterCursorUpdate?.({ x: object.x, y: object.y });
                   }}
                   onDragStart={(event) => startObjectDrag(object.id, event)}
                   onDragMove={(event) => moveObjectDrag(object.id, event)}
@@ -1031,18 +1118,34 @@ export default function InfiniteCanvas({
                     const node = event.target;
                     const scaleX = node.scaleX();
                     const scaleY = node.scaleY();
+                    const minimumWidth = isStickyNote ? 140 : 40;
+                    const minimumHeight = isStickyNote ? 120 : 20;
                     node.scaleX(1);
                     node.scaleY(1);
                     updateObject(object.id, {
                       x: node.x(),
                       y: node.y(),
-                      width: Math.max(40, object.width * scaleX),
-                      height: Math.max(20, object.height * scaleY),
+                      width: Math.max(minimumWidth, object.width * scaleX),
+                      height: Math.max(minimumHeight, object.height * scaleY),
                       rotation: node.rotation(),
                     });
                   }}
                 >
-                  {renderShape({
+                  {isStickyNote ? (
+                    <Shape
+                      sceneFunc={drawStickyNotePaper}
+                      width={object.width}
+                      height={object.height}
+                      fill={object.background}
+                      stroke="rgba(64, 53, 27, 0.18)"
+                      strokeWidth={1}
+                      opacity={object.backgroundOpacity ?? 1}
+                      shadowColor="#202f4d"
+                      shadowBlur={12}
+                      shadowOffsetY={5}
+                      shadowOpacity={0.2}
+                    />
+                  ) : renderShape({
                     ...object,
                     type: boxType,
                     fill: object.background,
@@ -1051,11 +1154,42 @@ export default function InfiniteCanvas({
                     dash: [],
                     cornerRadius: boxType === "roundedRect" ? object.cornerRadius ?? 8 : 0,
                   })}
+                  {isStickyNote && (
+                    <>
+                      <Line
+                        points={[
+                          0, object.height - 47,
+                          13, object.height - 22,
+                          48, object.height,
+                        ]}
+                        stroke="rgba(64, 53, 27, 0.18)"
+                        strokeWidth={1}
+                        opacity={object.backgroundOpacity ?? 1}
+                        listening={false}
+                      />
+                      <Rect
+                        x={object.width * 0.32}
+                        y={-13}
+                        width={object.width * 0.36}
+                        height={28}
+                        fill="#e8dcc2"
+                        stroke="rgba(112, 96, 62, 0.12)"
+                        strokeWidth={1}
+                        opacity={0.82}
+                        rotation={-2}
+                        shadowColor="#202f4d"
+                        shadowBlur={4}
+                        shadowOffsetY={2}
+                        shadowOpacity={0.12}
+                        listening={false}
+                      />
+                    </>
+                  )}
                   <Text
                     text={object.text || " "}
                     width={object.width}
                     height={object.height}
-                    padding={8}
+                    padding={isStickyNote ? 22 : 8}
                     fontFamily={object.fontFamily}
                     fontSize={object.fontSize}
                     fontStyle={`${object.italic ? "italic " : ""}${object.bold ? "bold" : "normal"}`.trim()}
@@ -1103,7 +1237,7 @@ export default function InfiniteCanvas({
                 width={object.width}
                 height={object.height}
                 rotation={object.rotation}
-                draggable={(tool === "select" || isShapeTool) && !object.locked}
+                draggable={(tool === "select" || isShapeTool) && !object.locked && !readOnly}
                 onClick={(event) => selectObject(event, object)}
                 onTap={(event) => selectObject(event, object)}
                 onDragStart={(event) => startObjectDrag(object.id, event)}
@@ -1131,7 +1265,11 @@ export default function InfiniteCanvas({
             );
           })}
           {objects
-            .filter((object) => object.type === "connector" && selectedIds.includes(object.id))
+            .filter((object) => (
+              !readOnly &&
+              object.type === "connector" &&
+              selectedIds.includes(object.id)
+            ))
             .flatMap((connector) => {
               const source = objects.find((object) => object.id === connector.sourceShapeId);
               const target = objects.find((object) => object.id === connector.targetShapeId);
@@ -1218,7 +1356,7 @@ export default function InfiniteCanvas({
               }, true)}
             </Group>
           )}
-          {hasTransformableSelection && (
+          {hasTransformableSelection && !readOnly && (
             <Transformer
               ref={transformerRef}
               rotateEnabled
@@ -1234,6 +1372,19 @@ export default function InfiniteCanvas({
           )}
         </Layer>
       </Stage>
+      {presenterCursor && (
+        <div
+          className="presenter-live-cursor"
+          style={{
+            left: presenterCursor.x * view.scale + view.x,
+            top: presenterCursor.y * view.scale + view.y,
+          }}
+          aria-hidden="true"
+        >
+          <Crown size={13} />
+          <span>Presenter</span>
+        </div>
+      )}
     </div>
   );
 }

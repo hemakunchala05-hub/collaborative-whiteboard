@@ -48,6 +48,7 @@ const boardObjectSchema = z
       "diamond",
       "connector",
       "text",
+      "sticky",
       "stroke",
       "highlighter",
       "arrow",
@@ -60,6 +61,7 @@ const boardObjectSchema = z
     rotation: z.number().finite().min(-36_000).max(36_000).optional(),
     strokeWidth: z.number().finite().min(0).max(1_000).optional(),
     opacity: z.number().finite().min(0).max(1).optional(),
+    backgroundOpacity: z.number().finite().min(0).max(1).optional(),
     fontSize: z.number().finite().positive().max(1_000).optional(),
     lineHeight: z.number().finite().positive().max(10).optional(),
     cornerRadius: z.number().finite().min(0).max(10_000).optional(),
@@ -105,7 +107,7 @@ const boardObjectSchema = z
 
     if (["rectangle", "roundedRect", "ellipse", "triangle", "diamond"].includes(object.type)) {
       requireFields(["x", "y", "width", "height"]);
-    } else if (object.type === "text") {
+    } else if (object.type === "text" || object.type === "sticky") {
       requireFields(["x", "y", "width", "height", "text"]);
     } else if (object.type === "image") {
       requireFields(["x", "y", "width", "height", "src"]);

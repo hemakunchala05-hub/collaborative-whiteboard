@@ -6,6 +6,7 @@ import BottomCanvasControls from "./components/layout/BottomCanvasControls.jsx";
 import ShapePropertiesToolbar from "./components/whiteboard/ShapePropertiesToolbar.jsx";
 import DrawingToolbar from "./components/whiteboard/DrawingToolbar.jsx";
 import TextToolbar from "./components/whiteboard/TextToolbar.jsx";
+import StickyNoteToolbar from "./components/whiteboard/StickyNoteToolbar.jsx";
 import ConnectorToolbar from "./components/whiteboard/ConnectorToolbar.jsx";
 import EraserToolbar from "./components/whiteboard/EraserToolbar.jsx";
 import LaserPointerToolbar from "./components/whiteboard/LaserPointerToolbar.jsx";
@@ -28,7 +29,9 @@ import {
 import { getSocket } from "./services/socketService.js";
 import RoomRequestsDialog from "./components/room/RoomRequestsDialog.jsx";
 import RoomParticipantsPopover from "./components/room/RoomParticipantsPopover.jsx";
+import RoomChatPanel from "./components/room/RoomChatPanel.jsx";
 import { mergeBoardObjects } from "./services/boardSync.js";
+import { saveStickyNote } from "./services/stickyNoteExport.js";
 
 function describeError(error) {
   const details = error.details
@@ -88,6 +91,11 @@ export default function App({
   const [selectedIds, setSelectedIds] = useState([]);
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState("");
+  const [stickyNoteSaveMessage, setStickyNoteSaveMessage] = useState({
+    noteId: null,
+    message: "",
+  });
+  const [isSavingStickyNote, setIsSavingStickyNote] = useState(false);
   const [drawingColor, setDrawingColor] = useState("#17243b");
   const [drawingSize, setDrawingSize] = useState(3);
   const [drawingOpacity, setDrawingOpacity] = useState(1);
@@ -114,6 +122,10 @@ export default function App({
   const [roomRequestsError, setRoomRequestsError] = useState("");
   const [processingRequest, setProcessingRequest] = useState(null);
   const [roomMembers, setRoomMembers] = useState([]);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatRecipient, setChatRecipient] = useState(null);
+  const [roomChatUnread, setRoomChatUnread] = useState(false);
+  const [privateChatUnreadIds, setPrivateChatUnreadIds] = useState(() => new Set());
   const [roomMembersLoading, setRoomMembersLoading] = useState(false);
   const [roomMembersError, setRoomMembersError] = useState("");
   const [roomMemberAction, setRoomMemberAction] = useState(null);
@@ -122,16 +134,25 @@ export default function App({
   const [voiceMicrophones, setVoiceMicrophones] = useState({});
   const [speakingUserIds, setSpeakingUserIds] = useState([]);
   const [remoteLaserStrokes, setRemoteLaserStrokes] = useState([]);
+  const [presenterCursor, setPresenterCursor] = useState(null);
   const boardVersionRef = useRef(0);
   const lastSavedSnapshotRef = useRef("[]");
   const laserTimeoutsRef = useRef(new Map());
+  const presenterCursorTimeoutsRef = useRef(new Map());
+  const lastPresenterCursorEmitAtRef = useRef(-Infinity);
   const voiceRoomRef = useRef(null);
   const voiceAudioContainerRef = useRef(null);
+  const chatConversationRef = useRef({ open: false, recipientId: null });
+  const chatUnreadRequestRef = useRef(0);
   const saveInProgressRef = useRef(false);
   const savePromiseRef = useRef(Promise.resolve());
   const queuedSaveRef = useRef(false);
   const boardConflictRef = useRef(false);
   const leavingRef = useRef(false);
+  chatConversationRef.current = {
+    open: chatOpen,
+    recipientId: chatRecipient?.userId ?? null,
+  };
 
   const loadRoomRequests = useCallback(async () => {
     if (!roomId || room?.role !== "host" || room.status !== "active") return;
@@ -286,6 +307,64 @@ export default function App({
   }, [currentUserId, refreshRoomMembers, room?.status, roomId, updateVoiceState]);
 
   useEffect(() => {
+    if (!roomId || room?.status !== "active") {
+      setRoomChatUnread(false);
+      setPrivateChatUnreadIds(new Set());
+      return undefined;
+    }
+
+    let active = true;
+    const socket = getSocket();
+    const loadUnreadState = () => {
+      const requestId = ++chatUnreadRequestRef.current;
+      socket.timeout(5000).emit("room:chat:unread", { roomId }, (timeoutError, result) => {
+        if (!active || requestId !== chatUnreadRequestRef.current) return;
+        if (timeoutError || !result?.ok) {
+          console.error(
+            "Could not load unread chat state:",
+            timeoutError ?? result?.error ?? "Unknown error",
+          );
+          return;
+        }
+        setRoomChatUnread(result.roomUnread === true);
+        setPrivateChatUnreadIds(new Set(result.privateUnreadUserIds ?? []));
+      });
+    };
+    const handleMessage = (message) => {
+      if (message.roomId !== roomId || message.senderId === currentUserId) return;
+      const conversation = chatConversationRef.current;
+      if (message.recipientId == null) {
+        if (!(conversation.open && conversation.recipientId == null)) {
+          setRoomChatUnread(true);
+        }
+      } else if (message.recipientId === currentUserId) {
+        if (!(conversation.open && conversation.recipientId === message.senderId)) {
+          setPrivateChatUnreadIds((current) => new Set(current).add(message.senderId));
+        }
+      }
+    };
+    const handleUnreadUpdated = ({ roomId: updatedRoomId }) => {
+      if (updatedRoomId === roomId) loadUnreadState();
+    };
+    const handleRoomPresenceUpdated = ({ roomId: updatedRoomId }) => {
+      if (updatedRoomId === roomId) loadUnreadState();
+    };
+
+    setRoomChatUnread(false);
+    setPrivateChatUnreadIds(new Set());
+    socket.on("room:chat:message", handleMessage);
+    socket.on("room:chat:unread:updated", handleUnreadUpdated);
+    socket.on("room:participants:updated", handleRoomPresenceUpdated);
+    loadUnreadState();
+    return () => {
+      active = false;
+      socket.off("room:chat:message", handleMessage);
+      socket.off("room:chat:unread:updated", handleUnreadUpdated);
+      socket.off("room:participants:updated", handleRoomPresenceUpdated);
+    };
+  }, [currentUserId, room?.status, roomId]);
+
+  useEffect(() => {
     if (!roomId || room?.status !== "active") return undefined;
     let cancelled = false;
     let connectedRoom;
@@ -436,6 +515,94 @@ export default function App({
     ) return;
     getSocket().emit("room:laser:end", { roomId, strokeId, durationMs });
   }, [room?.canDraw, room?.role, room?.status, roomId]);
+
+  const showPresenterCursor = useCallback((cursor) => {
+    setPresenterCursor(cursor);
+    const previousTimeout = presenterCursorTimeoutsRef.current.get(cursor.userId);
+    if (previousTimeout) window.clearTimeout(previousTimeout);
+    const timeout = window.setTimeout(() => {
+      setPresenterCursor((current) => (
+        current?.userId === cursor.userId ? null : current
+      ));
+      presenterCursorTimeoutsRef.current.delete(cursor.userId);
+    }, 1400);
+    presenterCursorTimeoutsRef.current.set(cursor.userId, timeout);
+  }, []);
+
+  const clearPresenterCursor = useCallback((userId) => {
+    const timeout = presenterCursorTimeoutsRef.current.get(userId);
+    if (timeout) window.clearTimeout(timeout);
+    presenterCursorTimeoutsRef.current.delete(userId);
+    setPresenterCursor((current) => (
+      current?.userId === userId ? null : current
+    ));
+  }, []);
+
+  const sendPresenterCursorUpdate = useCallback((point) => {
+    if (
+      !roomId ||
+      room?.status !== "active" ||
+      room?.isPresenter !== true ||
+      (room.role !== "host" && !room.canDraw)
+    ) return;
+    const now = performance.now();
+    if (now - lastPresenterCursorEmitAtRef.current < 50) return;
+    lastPresenterCursorEmitAtRef.current = now;
+    const cursor = { userId: currentUserId, x: point.x, y: point.y };
+    showPresenterCursor(cursor);
+    getSocket().volatile.emit("room:presenter:cursor:update", {
+      roomId,
+      x: point.x,
+      y: point.y,
+    });
+  }, [currentUserId, room?.canDraw, room?.isPresenter, room?.role, room?.status, roomId, showPresenterCursor]);
+
+  const finishPresenterCursor = useCallback(() => {
+    if (
+      roomId &&
+      room?.status === "active" &&
+      room?.isPresenter === true &&
+      (room.role === "host" || room.canDraw)
+    ) {
+      getSocket().volatile.emit("room:presenter:cursor:end", { roomId });
+    }
+    clearPresenterCursor(currentUserId);
+  }, [clearPresenterCursor, currentUserId, room?.canDraw, room?.isPresenter, room?.role, room?.status, roomId]);
+
+  useEffect(() => () => {
+    presenterCursorTimeoutsRef.current.forEach((timeout) => window.clearTimeout(timeout));
+    presenterCursorTimeoutsRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    setPresenterCursor(null);
+    presenterCursorTimeoutsRef.current.forEach((timeout) => window.clearTimeout(timeout));
+    presenterCursorTimeoutsRef.current.clear();
+    if (!roomId || room?.status !== "active") return undefined;
+    const socket = getSocket();
+    const handleCursorUpdate = ({ roomId: eventRoomId, userId, x, y }) => {
+      if (
+        eventRoomId !== roomId ||
+        typeof userId !== "string" ||
+        userId === currentUserId ||
+        !Number.isFinite(x) ||
+        !Number.isFinite(y)
+      ) return;
+      showPresenterCursor({ userId, x, y });
+    };
+    const handleCursorEnd = ({ roomId: eventRoomId, userId }) => {
+      if (eventRoomId === roomId && typeof userId === "string") {
+        clearPresenterCursor(userId);
+      }
+    };
+
+    socket.on("room:presenter:cursor:update", handleCursorUpdate);
+    socket.on("room:presenter:cursor:end", handleCursorEnd);
+    return () => {
+      socket.off("room:presenter:cursor:update", handleCursorUpdate);
+      socket.off("room:presenter:cursor:end", handleCursorEnd);
+    };
+  }, [clearPresenterCursor, currentUserId, room?.status, roomId, showPresenterCursor]);
 
   const applyRemoteRoomBoard = useCallback((serverBoard) => {
     const remoteObjects = serverBoard.objects ?? [];
@@ -1066,14 +1233,17 @@ export default function App({
     }
     const toolByKey = {
       v: "select", h: "hand", p: "pen",
-      t: "text",
+      t: "text", n: "sticky",
     };
-    if (!modifier && toolByKey[key]) setTool(toolByKey[key]);
+    if (!modifier && toolByKey[key]) {
+      if (key === "n") setSelectedIds([]);
+      setTool(toolByKey[key]);
+    }
   }, [deleteSelected, duplicateSelected, isReadOnly, pasteObjects, redo, selectedIds, undo]);
 
   const changeTool = useCallback((nextTool) => {
     setTool(nextTool);
-    if (["image", "connector", "shapes", "eraser", "laser"].includes(nextTool)) {
+    if (["image", "connector", "shapes", "eraser", "laser", "sticky"].includes(nextTool)) {
       setSelectedIds([]);
     }
     if (nextTool !== "image") setImageError("");
@@ -1081,6 +1251,38 @@ export default function App({
 
   const updateConnectorOptions = useCallback((updates) => {
     setConnectorOptions((current) => ({ ...current, ...updates }));
+  }, []);
+
+  const handleSaveStickyNote = useCallback(async (note) => {
+    setStickyNoteSaveMessage({ noteId: note.id, message: "" });
+    setIsSavingStickyNote(true);
+    try {
+      const method = await saveStickyNote(note.text);
+      if (method === "copied") {
+        setStickyNoteSaveMessage({
+          noteId: note.id,
+          message: "Copied. Paste the note into your notes app.",
+        });
+      } else if (method === "downloaded") {
+        setStickyNoteSaveMessage({ noteId: note.id, message: "Downloaded as a text file." });
+      } else {
+        setStickyNoteSaveMessage({ noteId: note.id, message: "Shared successfully." });
+      }
+    } catch (error) {
+      if (error?.name !== "AbortError") {
+        console.error("Could not save sticky note.", error);
+        setStickyNoteSaveMessage(
+          {
+            noteId: note.id,
+            message: error instanceof Error
+              ? `Could not save note: ${error.message}`
+              : "Could not save note.",
+          },
+        );
+      }
+    } finally {
+      setIsSavingStickyNote(false);
+    }
   }, []);
 
   const handleExport = useCallback(async (format) => {
@@ -1125,9 +1327,11 @@ export default function App({
         showShare={Boolean(room)}
         roomIsActive={room?.status === "active"}
         readOnly={isReadOnly}
-        readOnlyMessage={isArchivedMeeting || room?.status === "ended"
-          ? "Read-only meeting archive: export only"
-          : undefined}
+        readOnlyMessage={
+          isArchivedMeeting || room?.status === "ended"
+            ? "Read-only meeting archive: export board or share notes"
+            : undefined
+        }
         saveState={saveState}
         saveError={saveError}
         onRetrySave={() => setSaveCycle((current) => current + 1)}
@@ -1142,6 +1346,30 @@ export default function App({
       />
       {room?.status === "active" && room.membershipStatus !== "left" && (
         <div className="room-floating-widgets">
+          <RoomChatPanel
+            roomId={roomId}
+            roomName={room.roomName}
+            members={roomMembers}
+            currentUserId={currentUserId}
+            open={chatOpen}
+            recipient={chatRecipient}
+            hasUnread={roomChatUnread}
+            onToggle={() => {
+              if (chatOpen) {
+                setChatOpen(false);
+                setChatRecipient(null);
+              } else {
+                setChatRecipient(null);
+                setActiveRoomPopover(null);
+                setChatOpen(true);
+              }
+            }}
+            onClose={() => {
+              setChatOpen(false);
+              setChatRecipient(null);
+            }}
+            onBackToRoom={() => setChatRecipient(null)}
+          />
           {room.role === "host" && (
             <RoomRequestsDialog
               roomName={room.roomName}
@@ -1150,9 +1378,13 @@ export default function App({
               error={roomRequestsError}
               loading={roomRequestsLoading}
               processingRequest={processingRequest}
-              onToggle={() => setActiveRoomPopover((current) => (
-                current === "requests" ? null : "requests"
-              ))}
+              onToggle={() => {
+                setChatOpen(false);
+                setChatRecipient(null);
+                setActiveRoomPopover((current) => (
+                  current === "requests" ? null : "requests"
+                ));
+              }}
               onAllow={(request) => void handleRoomRequestAction(request, "allow")}
               onReject={(request) => void handleRoomRequestAction(request, "reject")}
             />
@@ -1165,6 +1397,7 @@ export default function App({
               isSpeaking: speakingUserIds.includes(member.userId),
             }))}
             currentUserId={currentUserId}
+            unreadPrivateChatIds={privateChatUnreadIds}
             isHost={room.role === "host"}
             open={activeRoomPopover === "participants"}
             loading={roomMembersLoading}
@@ -1172,13 +1405,22 @@ export default function App({
             voiceState={voiceState}
             voiceError={voiceError}
             actionBusy={roomMemberAction}
-            onToggle={() => setActiveRoomPopover((current) => (
-              current === "participants" ? null : "participants"
-            ))}
+            onToggle={() => {
+              setChatOpen(false);
+              setChatRecipient(null);
+              setActiveRoomPopover((current) => (
+                current === "participants" ? null : "participants"
+              ));
+            }}
             onToggleDrawing={(member) => void handleRoomMemberAction(member, "drawing")}
             onToggleMicrophoneLock={(member) => void handleRoomMemberAction(member, "microphone")}
             onTogglePresenter={(member) => void handleRoomMemberAction(member, "presenter")}
             onToggleOwnMicrophone={() => void handleOwnMicrophoneToggle()}
+            onChat={(member) => {
+              setChatRecipient(member);
+              setChatOpen(true);
+              setActiveRoomPopover(null);
+            }}
           />
         </div>
       )}
@@ -1198,10 +1440,10 @@ export default function App({
           )}
         </div>
       )}
-      <LeftToolPanel activeTool={tool} onToolChange={changeTool} />
+      <LeftToolPanel activeTool={isReadOnly ? "select" : tool} onToolChange={changeTool} />
       <main className="canvas-region" aria-label="Infinite whiteboard canvas">
         <InfiniteCanvas
-          tool={tool}
+          tool={isReadOnly ? "select" : tool}
           onToolChange={changeTool}
           shapeType={shapeType}
           connectorRoute={connectorOptions.route}
@@ -1224,6 +1466,10 @@ export default function App({
           remoteLaserStrokes={remoteLaserStrokes}
           onLaserUpdate={sendRoomLaserUpdate}
           onLaserEnd={finishRoomLaser}
+          readOnly={isReadOnly}
+          presenterCursor={presenterCursor}
+          onPresenterCursorUpdate={sendPresenterCursorUpdate}
+          onPresenterCursorEnd={finishPresenterCursor}
           onImageError={setImageError}
           objectNodeRefs={objectNodeRefs}
         />
@@ -1274,9 +1520,27 @@ export default function App({
           onShapeTypeChange={setShapeType}
         />
       )}
-      {!isReadOnly && selectedIds.length > 0 && (
+      {selectedIds.length > 0 && (
         (() => {
           const selectedObjects = objects.filter((object) => selectedIds.includes(object.id));
+          const stickyObject = selectedObjects.find((object) => object.type === "sticky");
+          if (stickyObject) {
+            if (selectedObjects.length !== 1) return null;
+            return (
+              <StickyNoteToolbar
+                object={stickyObject}
+                onChange={updateSelected}
+                onDelete={deleteSelected}
+                onSave={() => void handleSaveStickyNote(stickyObject)}
+                saveMessage={stickyNoteSaveMessage.noteId === stickyObject.id
+                  ? stickyNoteSaveMessage.message
+                  : ""}
+                isSaving={isSavingStickyNote}
+                readOnly={isReadOnly}
+              />
+            );
+          }
+          if (isReadOnly) return null;
           const imageObject = selectedObjects.find((object) => object.type === "image");
           if (imageObject) {
             return (

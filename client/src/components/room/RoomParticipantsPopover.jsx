@@ -1,8 +1,10 @@
 import {
   Crown,
+  MessageCircle,
   Mic,
   MicOff,
   Pencil,
+  PencilOff,
   Users,
   X,
 } from "lucide-react";
@@ -32,6 +34,8 @@ export default function RoomParticipantsPopover({
   onToggleMicrophoneLock,
   onTogglePresenter,
   onToggleOwnMicrophone,
+  onChat,
+  unreadPrivateChatIds = new Set(),
 }) {
   const connectedCount = members.filter((member) => member.isConnected).length;
   const sortedMembers = [...members].sort((first, second) => (
@@ -130,7 +134,9 @@ export default function RoomParticipantsPopover({
                           </span>
                         )}
                         <span className="room-participant__mic-status">
-                          {hasMicrophoneStatus && microphoneEnabled
+                          {member.microphoneLocked
+                            ? <MicOff size={12} aria-hidden="true" />
+                            : hasMicrophoneStatus && microphoneEnabled
                             ? <Mic size={12} aria-hidden="true" />
                             : hasMicrophoneStatus
                               ? <MicOff size={12} aria-hidden="true" />
@@ -153,7 +159,9 @@ export default function RoomParticipantsPopover({
                             disabled={isBusy}
                             onClick={() => onToggleDrawing(member)}
                           >
-                            <Pencil size={15} />
+                            {member.canDraw
+                              ? <Pencil size={15} />
+                              : <PencilOff size={15} />}
                           </button>
                           <button
                             className={`room-participant__action${member.microphoneLocked ? " is-locked" : ""}`}
@@ -176,6 +184,20 @@ export default function RoomParticipantsPopover({
                             <Crown size={15} />
                           </button>
                         </>
+                      )}
+                      {!isSelf && (
+                        <button
+                          className="room-participant__action"
+                          type="button"
+                          aria-label={`Chat privately with ${member.displayName}${unreadPrivateChatIds.has(member.userId) ? ", unread messages" : ""}`}
+                          title="Chat privately"
+                          onClick={() => onChat(member)}
+                        >
+                          <MessageCircle size={15} />
+                          {unreadPrivateChatIds.has(member.userId) && (
+                            <span className="room-requests-trigger__dot" aria-hidden="true" />
+                          )}
+                        </button>
                       )}
                       {isSelf && !member.microphoneLocked && (
                         <button
