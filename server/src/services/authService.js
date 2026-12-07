@@ -4,12 +4,13 @@ import bcrypt from "bcryptjs";
 import ApiError from "../utils/ApiError.js";
 
 const SALT_ROUNDS = 10;
+const SESSION_DURATION_MS = 3 * 60 * 60 * 1000;
 
 export async function hashPassword(password) {
   return bcrypt.hash(password, SALT_ROUNDS);
 }
 
-export function createAuthToken(user) {
+export function createAuthToken(user, tokenVersion = user.tokenVersion ?? 0) {
   const secret = process.env.JWT_SECRET;
   if (!secret) {
     throw new ApiError(
@@ -24,7 +25,7 @@ export function createAuthToken(user) {
       sub: user._id.toString(),
       email: user.email,
       userType: user.userType,
-      tokenVersion: user.tokenVersion ?? 0,
+      tokenVersion,
     },
     secret,
     { expiresIn: "3h", algorithm: "HS256" },
@@ -75,7 +76,33 @@ export async function loginUser({ email, password }) {
     throw new ApiError(403, "ACCOUNT_INACTIVE", "This account is inactive");
   }
 
-  const token = createAuthToken(user);
+  const now = new Date();
+  const tokenVersion = user.tokenVersion ?? 0;
+  const token = createAuthToken(user, tokenVersion + 1);
+  const activeUser = await User.findOneAndUpdate(
+    {
+      _id: user._id,
+      isActive: true,
+      tokenVersion,
+      $or: [
+        { activeSessionExpiresAt: { $exists: false } },
+        { activeSessionExpiresAt: null },
+        { activeSessionExpiresAt: { $lte: now } },
+      ],
+    },
+    {
+      $set: { activeSessionExpiresAt: new Date(now.getTime() + SESSION_DURATION_MS) },
+      $inc: { tokenVersion: 1 },
+    },
+    { new: true },
+  );
+  if (!activeUser) {
+    throw new ApiError(
+      409,
+      "SESSION_ALREADY_ACTIVE",
+      "This account already has an active sign-in",
+    );
+  }
 
   return {
     token,
@@ -91,6 +118,7 @@ export async function loginUser({ email, password }) {
 export async function logoutUser(userId) {
   const user = await User.findByIdAndUpdate(userId, {
     $inc: { tokenVersion: 1 },
+    $unset: { activeSessionExpiresAt: "" },
   });
   if (!user) {
     throw new ApiError(401, "INVALID_TOKEN", "Invalid or expired token");

@@ -143,7 +143,6 @@ export default function App({
   const voiceRoomRef = useRef(null);
   const voiceAudioContainerRef = useRef(null);
   const chatConversationRef = useRef({ open: false, recipientId: null });
-  const chatUnreadRequestRef = useRef(0);
   const saveInProgressRef = useRef(false);
   const savePromiseRef = useRef(Promise.resolve());
   const queuedSaveRef = useRef(false);
@@ -313,23 +312,7 @@ export default function App({
       return undefined;
     }
 
-    let active = true;
     const socket = getSocket();
-    const loadUnreadState = () => {
-      const requestId = ++chatUnreadRequestRef.current;
-      socket.timeout(5000).emit("room:chat:unread", { roomId }, (timeoutError, result) => {
-        if (!active || requestId !== chatUnreadRequestRef.current) return;
-        if (timeoutError || !result?.ok) {
-          console.error(
-            "Could not load unread chat state:",
-            timeoutError ?? result?.error ?? "Unknown error",
-          );
-          return;
-        }
-        setRoomChatUnread(result.roomUnread === true);
-        setPrivateChatUnreadIds(new Set(result.privateUnreadUserIds ?? []));
-      });
-    };
     const handleMessage = (message) => {
       if (message.roomId !== roomId || message.senderId === currentUserId) return;
       const conversation = chatConversationRef.current;
@@ -344,23 +327,27 @@ export default function App({
       }
     };
     const handleUnreadUpdated = ({ roomId: updatedRoomId }) => {
-      if (updatedRoomId === roomId) loadUnreadState();
-    };
-    const handleRoomPresenceUpdated = ({ roomId: updatedRoomId }) => {
-      if (updatedRoomId === roomId) loadUnreadState();
+      if (updatedRoomId !== roomId) return;
+      const conversation = chatConversationRef.current;
+      if (!conversation.open) return;
+      if (conversation.recipientId == null) {
+        setRoomChatUnread(false);
+      } else {
+        setPrivateChatUnreadIds((current) => {
+          const next = new Set(current);
+          next.delete(conversation.recipientId);
+          return next;
+        });
+      }
     };
 
     setRoomChatUnread(false);
     setPrivateChatUnreadIds(new Set());
     socket.on("room:chat:message", handleMessage);
     socket.on("room:chat:unread:updated", handleUnreadUpdated);
-    socket.on("room:participants:updated", handleRoomPresenceUpdated);
-    loadUnreadState();
     return () => {
-      active = false;
       socket.off("room:chat:message", handleMessage);
       socket.off("room:chat:unread:updated", handleUnreadUpdated);
-      socket.off("room:participants:updated", handleRoomPresenceUpdated);
     };
   }, [currentUserId, room?.status, roomId]);
 
@@ -1359,6 +1346,7 @@ export default function App({
                 setChatOpen(false);
                 setChatRecipient(null);
               } else {
+                setRoomChatUnread(false);
                 setChatRecipient(null);
                 setActiveRoomPopover(null);
                 setChatOpen(true);
@@ -1417,6 +1405,11 @@ export default function App({
             onTogglePresenter={(member) => void handleRoomMemberAction(member, "presenter")}
             onToggleOwnMicrophone={() => void handleOwnMicrophoneToggle()}
             onChat={(member) => {
+              setPrivateChatUnreadIds((current) => {
+                const next = new Set(current);
+                next.delete(member.userId);
+                return next;
+              });
               setChatRecipient(member);
               setChatOpen(true);
               setActiveRoomPopover(null);

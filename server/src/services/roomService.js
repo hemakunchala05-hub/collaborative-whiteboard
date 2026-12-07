@@ -390,77 +390,7 @@ export async function assignPresenter(roomId, hostId, participantId) {
   };
 }
 
-export async function leaveRoomForUser(roomId, userId) {
-  const room = await findActiveRoom(roomId);
-  const member = room.members.find(
-    (roomMember) => idString(roomMember.userId) === userId,
-  );
-  if (!member || member.membershipStatus === "left") {
-    throw new ApiError(404, "ROOM_MEMBER_NOT_FOUND", "Room member not found");
-  }
-
-  const wasHost = room.hostId.toString() === userId;
-  const wasPresenter = room.presenterId.toString() === userId;
-  const nextHostCandidates = wasHost
-    ? room.members.filter((candidate) => (
-      candidate.membershipStatus === "accepted" &&
-      idString(candidate.userId) !== userId
-    ))
-    : [];
-  const nextHost = nextHostCandidates.length > 0
-    ? nextHostCandidates[Math.floor(Math.random() * nextHostCandidates.length)]
-    : null;
-  const board = member.membershipStatus === "accepted"
-    ? await Board.findOne({ roomId: room._id }).lean()
-    : null;
-  if (member.membershipStatus === "accepted") {
-    await archiveRoomForMember(room, member, board);
-  }
-
-  member.membershipStatus = "left";
-  member.connectionStatus = "offline";
-  room.pendingRequests = room.pendingRequests.filter(
-    (request) => idString(request.userId) !== userId,
-  );
-
-  let newPresenterId = null;
-  if (wasHost && nextHost) {
-    member.role = "participant";
-    nextHost.role = "host";
-    room.hostId = nextHost.userId;
-  }
-  if (wasPresenter) {
-    if (member.role === "presenter") member.role = "participant";
-    const nextPresenter = nextHost && wasHost
-      ? nextHost
-      : room.members.find((candidate) => (
-        candidate.membershipStatus === "accepted" &&
-        idString(candidate.userId) !== userId
-      ));
-    if (nextPresenter) {
-      room.presenterId = nextPresenter.userId;
-      if (nextPresenter.role === "participant") nextPresenter.role = "presenter";
-      newPresenterId = idString(nextPresenter.userId);
-    } else {
-      room.presenterId = room.hostId;
-      newPresenterId = room.hostId.toString();
-    }
-  }
-
-  await room.save();
-  return {
-    roomId: room._id.toString(),
-    userId,
-    newPresenterId,
-    hostId: room.hostId.toString(),
-    newHostId: nextHost ? idString(nextHost.userId) : null,
-  };
-}
-
-export async function endRoomForUser(roomId, hostId) {
-  const room = await findActiveRoom(roomId);
-  requireHost(room, hostId, "end the meeting");
-
+async function archiveAndDeleteRoom(room) {
   const board = await Board.findOne({ roomId: room._id }).lean();
   const retainedMembers = room.members.filter((member) =>
     member.membershipStatus === "accepted",
@@ -497,6 +427,162 @@ export async function endRoomForUser(roomId, hostId) {
       .filter(Boolean),
     status: "ended",
   };
+}
+
+export async function endRoomIfEmpty(roomId) {
+  const room = await Room.findOneAndUpdate(
+    { _id: roomId, status: "active" },
+    { $set: { status: "ending" } },
+    { new: true },
+  );
+  if (room) return archiveAndDeleteRoom(room);
+
+  const endingRoom = await Room.findOne({ _id: roomId, status: "ending" });
+  return endingRoom ? archiveAndDeleteRoom(endingRoom) : null;
+}
+
+export async function assignRoomHostToConnectedMember(roomId, connectedUserIds) {
+  if (connectedUserIds.length === 0) return null;
+  const room = await Room.findOne({ _id: roomId, status: "active" });
+  if (!room) return null;
+
+  const currentHostId = idString(room.hostId);
+  if (connectedUserIds.includes(currentHostId)) return null;
+
+  const newHost = room.members.find((member) =>
+    member.membershipStatus === "accepted" &&
+    connectedUserIds.includes(idString(member.userId)),
+  );
+  if (!newHost) return null;
+
+  const previousHost = room.members.find(
+    (member) => idString(member.userId) === currentHostId,
+  );
+  if (previousHost) {
+    previousHost.role = "participant";
+    previousHost.canDraw = false;
+  }
+  newHost.role = "host";
+  newHost.canDraw = true;
+  room.hostId = newHost.userId;
+  await room.save();
+
+  return {
+    roomId: room._id.toString(),
+    hostId: idString(newHost.userId),
+  };
+}
+
+export async function leaveRoomForUser(roomId, userId) {
+  const room = await findActiveRoom(roomId);
+  const member = room.members.find(
+    (roomMember) => idString(roomMember.userId) === userId,
+  );
+  if (!member || member.membershipStatus === "left") {
+    throw new ApiError(404, "ROOM_MEMBER_NOT_FOUND", "Room member not found");
+  }
+
+  const wasHost = room.hostId.toString() === userId;
+  const previousHostId = room.hostId.toString();
+  const wasPresenter = room.presenterId.toString() === userId;
+  const nextHostCandidates = wasHost
+    ? room.members.filter((candidate) => (
+      candidate.membershipStatus === "accepted" &&
+      idString(candidate.userId) !== userId
+    ))
+    : [];
+  const nextHost = nextHostCandidates.length > 0
+    ? nextHostCandidates[Math.floor(Math.random() * nextHostCandidates.length)]
+    : null;
+  const board = member.membershipStatus === "accepted"
+    ? await Board.findOne({ roomId: room._id }).lean()
+    : null;
+  if (member.membershipStatus === "accepted") {
+    await archiveRoomForMember(room, member, board);
+  }
+
+  member.membershipStatus = "left";
+  member.connectionStatus = "offline";
+  room.pendingRequests = room.pendingRequests.filter(
+    (request) => idString(request.userId) !== userId,
+  );
+
+  let newPresenterId = null;
+  if (wasHost && nextHost) {
+    member.role = "participant";
+    member.canDraw = false;
+    nextHost.role = "host";
+    nextHost.canDraw = true;
+    room.hostId = nextHost.userId;
+  }
+  if (wasPresenter) {
+    if (member.role === "presenter") member.role = "participant";
+    const nextPresenter = nextHost && wasHost
+      ? nextHost
+      : room.members.find((candidate) => (
+        candidate.membershipStatus === "accepted" &&
+        idString(candidate.userId) !== userId
+      ));
+    if (nextPresenter) {
+      room.presenterId = nextPresenter.userId;
+      if (nextPresenter.role === "participant") nextPresenter.role = "presenter";
+      newPresenterId = idString(nextPresenter.userId);
+    } else {
+      room.presenterId = room.hostId;
+      newPresenterId = room.hostId.toString();
+    }
+  }
+
+  const acceptedMembers = room.members.filter(
+    (candidate) => candidate.membershipStatus === "accepted",
+  );
+  if (acceptedMembers.length === 0) {
+    room.status = "ending";
+    await room.save();
+    return archiveAndDeleteRoom(room);
+  }
+
+  let newHost = acceptedMembers.find(
+    (candidate) => idString(candidate.userId) === room.hostId.toString(),
+  );
+  if (!newHost) {
+    newHost = acceptedMembers[0];
+    const previousHost = room.members.find(
+      (candidate) => idString(candidate.userId) === room.hostId.toString(),
+    );
+    if (previousHost) {
+      previousHost.role = "participant";
+      previousHost.canDraw = false;
+    }
+    newHost.role = "host";
+    newHost.canDraw = true;
+    room.hostId = newHost.userId;
+  }
+
+  await room.save();
+  return {
+    roomId: room._id.toString(),
+    userId,
+    newPresenterId,
+    hostId: room.hostId.toString(),
+    newHostId: idString(newHost.userId) !== previousHostId
+      ? idString(newHost.userId)
+      : null,
+  };
+}
+
+export async function endRoomForUser(roomId, hostId) {
+  const room = await findActiveRoom(roomId);
+  requireHost(room, hostId, "end the meeting");
+  const endingRoom = await Room.findOneAndUpdate(
+    { _id: room._id, hostId, status: "active" },
+    { $set: { status: "ending" } },
+    { new: true },
+  );
+  if (!endingRoom) {
+    throw new ApiError(409, "ROOM_NOT_ACTIVE", "This room is no longer active");
+  }
+  return archiveAndDeleteRoom(endingRoom);
 }
 
 export async function getDrawingPermission(roomId, userId) {

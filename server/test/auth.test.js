@@ -221,7 +221,10 @@ test("logout increments the account token version", async () => {
 
   try {
     await logoutUser(userId);
-    assert.deepEqual(update, { $inc: { tokenVersion: 1 } });
+    assert.deepEqual(update, {
+      $inc: { tokenVersion: 1 },
+      $unset: { activeSessionExpiresAt: "" },
+    });
   } finally {
     User.findByIdAndUpdate = previousFindByIdAndUpdate;
   }
@@ -230,6 +233,7 @@ test("logout increments the account token version", async () => {
 test("login accepts a password matching the stored hash", async () => {
   const previousSecret = process.env.JWT_SECRET;
   const previousFindOne = User.findOne;
+  const previousFindOneAndUpdate = User.findOneAndUpdate;
   const secret = randomBytes(32).toString("hex");
   const hashedPassword = await hashPassword("password123");
   const mockUser = {
@@ -248,6 +252,13 @@ test("login accepts a password matching the stored hash", async () => {
       return Promise.resolve(mockUser);
     },
   });
+  let updateFilter;
+  let update;
+  User.findOneAndUpdate = async (filter, changes) => {
+    updateFilter = filter;
+    update = changes;
+    return { ...mockUser, tokenVersion: 1 };
+  };
 
   try {
     const result = await loginUser({
@@ -256,9 +267,56 @@ test("login accepts a password matching the stored hash", async () => {
     });
 
     assert.equal(typeof result.token, "string");
+    assert.equal(jwt.decode(result.token).tokenVersion, 1);
     assert.equal(result.user.email, "ada@example.com");
+    assert.equal(updateFilter._id, mockUser._id);
+    assert.equal(updateFilter.tokenVersion, 0);
+    assert.equal(updateFilter.$or.length, 3);
+    assert.ok(update.$set.activeSessionExpiresAt instanceof Date);
+    assert.deepEqual(update.$inc, { tokenVersion: 1 });
   } finally {
     User.findOne = previousFindOne;
+    User.findOneAndUpdate = previousFindOneAndUpdate;
+    if (previousSecret === undefined) {
+      delete process.env.JWT_SECRET;
+    } else {
+      process.env.JWT_SECRET = previousSecret;
+    }
+  }
+});
+
+test("login rejects a second active session for the account", async () => {
+  const previousSecret = process.env.JWT_SECRET;
+  const previousFindOne = User.findOne;
+  const previousFindOneAndUpdate = User.findOneAndUpdate;
+  process.env.JWT_SECRET = randomBytes(32).toString("hex");
+  const hashedPassword = await hashPassword("password123");
+  User.findOne = () => ({
+    select() {
+      return Promise.resolve({
+        _id: new mongoose.Types.ObjectId(),
+        email: "ada@example.com",
+        userType: "Registered",
+        hashed_password: hashedPassword,
+        isActive: true,
+        tokenVersion: 1,
+      });
+    },
+  });
+  User.findOneAndUpdate = async () => null;
+
+  try {
+    await assert.rejects(
+      loginUser({ email: "ada@example.com", password: "password123" }),
+      (error) => {
+        assert.equal(error.statusCode, 409);
+        assert.equal(error.code, "SESSION_ALREADY_ACTIVE");
+        return true;
+      },
+    );
+  } finally {
+    User.findOne = previousFindOne;
+    User.findOneAndUpdate = previousFindOneAndUpdate;
     if (previousSecret === undefined) {
       delete process.env.JWT_SECRET;
     } else {

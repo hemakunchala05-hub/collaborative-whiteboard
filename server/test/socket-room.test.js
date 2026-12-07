@@ -7,12 +7,15 @@ import registerSocketHandlers, {
   broadcastRoomParticipants,
   canSendPresenterCursor,
   canSendRoomLaser,
+  cancelScheduledRoomEnd,
   getConnectedRoomUserIds,
+  ROOM_EMPTY_GRACE_PERIOD_MS,
   joinAuthenticatedSocketRoom,
   leaveAuthenticatedSocketRoom,
   normalizeLaserStroke,
   normalizePresenterCursor,
   normalizeRoomChatText,
+  scheduleRoomEndIfEmpty,
 } from "../src/sockets/index.js";
 
 test("socket can join an active room only after membership is persisted", async () => {
@@ -175,6 +178,89 @@ test("room participant presence reports unique authenticated socket users", asyn
     event: "room:participants:updated",
     payload: { roomId, userIds: [firstUserId, secondUserId] },
   }]);
+});
+
+test("empty rooms are scheduled for end after the five-minute grace period", async () => {
+  const previousFindOneAndUpdate = Room.findOneAndUpdate;
+  const previousFindOne = Room.findOne;
+  const roomId = new mongoose.Types.ObjectId().toString();
+  const events = [];
+  let endAttempted = false;
+  const io = {
+    in(id) {
+      assert.equal(id, roomId);
+      return {
+        async fetchSockets() {
+          return [];
+        },
+      };
+    },
+    to(id) {
+      assert.equal(id, roomId);
+      return {
+        emit(event, payload) {
+          events.push({ event, payload });
+        },
+      };
+    },
+  };
+  Room.findOneAndUpdate = async (filter) => {
+    assert.deepEqual(filter, { _id: roomId, status: "active" });
+    endAttempted = true;
+    return null;
+  };
+  Room.findOne = async () => null;
+
+  try {
+    assert.equal(ROOM_EMPTY_GRACE_PERIOD_MS, 5 * 60 * 1000);
+    scheduleRoomEndIfEmpty(io, roomId, 5);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(endAttempted, true);
+    assert.ok(events.some(({ event, payload }) =>
+      event === "room:participants:updated" &&
+      payload.userIds.length === 0,
+    ));
+  } finally {
+    cancelScheduledRoomEnd(roomId);
+    Room.findOneAndUpdate = previousFindOneAndUpdate;
+    Room.findOne = previousFindOne;
+  }
+});
+
+test("a reconnect during the grace period prevents automatic room cleanup", async () => {
+  const previousFindOneAndUpdate = Room.findOneAndUpdate;
+  const previousFindOne = Room.findOne;
+  const roomId = new mongoose.Types.ObjectId().toString();
+  const userId = new mongoose.Types.ObjectId().toString();
+  let endAttempted = false;
+  Room.findOneAndUpdate = async () => {
+    endAttempted = true;
+    return null;
+  };
+  Room.findOne = async () => null;
+  const io = {
+    in() {
+      return {
+        async fetchSockets() {
+          return [{ data: { user: { id: userId } } }];
+        },
+      };
+    },
+    to() {
+      return { emit() {} };
+    },
+  };
+
+  try {
+    scheduleRoomEndIfEmpty(io, roomId, 5);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(endAttempted, false);
+  } finally {
+    cancelScheduledRoomEnd(roomId);
+    Room.findOneAndUpdate = previousFindOneAndUpdate;
+    Room.findOne = previousFindOne;
+  }
 });
 
 test("laser payloads are normalized and reject malformed paths", () => {

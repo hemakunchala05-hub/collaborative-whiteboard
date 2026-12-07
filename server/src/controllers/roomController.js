@@ -12,9 +12,12 @@ import {
   setMemberDrawPermission,
 } from "../services/roomService.js";
 import {
+  broadcastRoomEnded,
   broadcastRoomParticipants,
+  cancelScheduledRoomEnd,
   getConnectedRoomUserIds,
   getUserSocketRoom,
+  refreshRoomPresence,
 } from "../sockets/index.js";
 import ApiError from "../utils/ApiError.js";
 
@@ -230,6 +233,12 @@ export async function leaveRoom(req, res, next) {
     }
 
     const result = await leaveRoomForUser(req.params.roomId, req.userId);
+    if (result.status === "ended") {
+      cancelScheduledRoomEnd(result.roomId);
+      await broadcastRoomEnded(io, result);
+      return res.status(200).json({ room: result });
+    }
+
     io.to(result.roomId).emit("room:members:updated", {
       roomId: result.roomId,
       leftUserId: result.userId,
@@ -242,7 +251,7 @@ export async function leaveRoom(req, res, next) {
       userId: result.userId,
     });
     await io.in(userRoom).socketsLeave(result.roomId);
-    await broadcastRoomParticipants(io, result.roomId);
+    await refreshRoomPresence(io, result.roomId);
     if (result.newHostId) {
       io.to(getUserSocketRoom(result.newHostId)).emit("room:host:updated", {
         roomId: result.roomId,
@@ -268,14 +277,8 @@ export async function endRoom(req, res, next) {
     }
 
     const result = await endRoomForUser(req.params.roomId, req.userId);
-    for (const userId of result.userIds) {
-      const userRoom = getUserSocketRoom(userId);
-      io.to(userRoom).emit("room:ended", {
-        roomId: result.roomId,
-        boardCopied: result.archivedUserIds.includes(userId),
-      });
-    }
-    await io.in(result.roomId).disconnectSockets(true);
+    cancelScheduledRoomEnd(result.roomId);
+    await broadcastRoomEnded(io, result);
 
     return res.status(200).json({ room: result });
   } catch (error) {

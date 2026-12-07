@@ -2,6 +2,15 @@ import mongoose from "mongoose";
 import Room from "../models/Room.js";
 import RoomMessage from "../models/RoomMessage.js";
 import ApiError from "../utils/ApiError.js";
+import {
+  assignRoomHostToConnectedMember,
+  endRoomIfEmpty,
+} from "../services/roomService.js";
+
+export const ROOM_EMPTY_GRACE_PERIOD_MS = 5 * 60 * 1000;
+
+const roomEndTimers = new Map();
+const roomsEnding = new Set();
 
 export function normalizeLaserStroke(stroke) {
   if (
@@ -207,11 +216,110 @@ export async function broadcastRoomParticipants(io, roomId) {
   return userIds;
 }
 
+export function cancelScheduledRoomEnd(roomId) {
+  const timer = roomEndTimers.get(roomId);
+  if (timer) clearTimeout(timer);
+  roomEndTimers.delete(roomId);
+}
+
+export async function broadcastRoomEnded(io, result) {
+  for (const userId of result.userIds) {
+    io.to(getUserSocketRoom(userId)).emit("room:ended", {
+      roomId: result.roomId,
+      boardCopied: result.archivedUserIds.includes(userId),
+    });
+  }
+  await io.in(result.roomId).disconnectSockets(true);
+}
+
+export function scheduleRoomEndIfEmpty(
+  io,
+  roomId,
+  delayMs = ROOM_EMPTY_GRACE_PERIOD_MS,
+) {
+  cancelScheduledRoomEnd(roomId);
+  const timer = setTimeout(async () => {
+    if (roomEndTimers.get(roomId) !== timer) return;
+
+    try {
+      const userIds = await getConnectedRoomUserIds(io, roomId);
+      if (roomEndTimers.get(roomId) !== timer) return;
+      io.to(roomId).emit("room:participants:updated", { roomId, userIds });
+      if (roomEndTimers.get(roomId) !== timer) return;
+
+      if (userIds.length > 0) {
+        cancelScheduledRoomEnd(roomId);
+        const hostUpdate = await assignRoomHostToConnectedMember(roomId, userIds);
+        if (hostUpdate) {
+          io.to(roomId).emit("room:members:updated", { roomId });
+          io.to(getUserSocketRoom(hostUpdate.hostId)).emit(
+            "room:host:updated",
+            hostUpdate,
+          );
+        }
+        return;
+      }
+
+      roomEndTimers.delete(roomId);
+      roomsEnding.add(roomId);
+      try {
+        const result = await endRoomIfEmpty(roomId);
+        if (result) await broadcastRoomEnded(io, result);
+      } finally {
+        roomsEnding.delete(roomId);
+      }
+    } catch (error) {
+      console.error(`Empty room cleanup failed for ${roomId}:`, error);
+      if (roomEndTimers.get(roomId) === timer) {
+        roomEndTimers.delete(roomId);
+      }
+      if (!roomEndTimers.has(roomId)) {
+        scheduleRoomEndIfEmpty(io, roomId, 30_000);
+      }
+    }
+  }, delayMs);
+  timer.unref?.();
+  roomEndTimers.set(roomId, timer);
+}
+
+export async function refreshRoomPresence(io, roomId) {
+  const userIds = await broadcastRoomParticipants(io, roomId);
+  if (userIds.length === 0) {
+    scheduleRoomEndIfEmpty(io, roomId);
+    return userIds;
+  }
+
+  cancelScheduledRoomEnd(roomId);
+  if (roomsEnding.has(roomId)) return userIds;
+
+  const hostUpdate = await assignRoomHostToConnectedMember(roomId, userIds);
+  if (hostUpdate) {
+    io.to(roomId).emit("room:members:updated", { roomId });
+    io.to(getUserSocketRoom(hostUpdate.hostId)).emit(
+      "room:host:updated",
+      hostUpdate,
+    );
+  }
+  return userIds;
+}
+
+export async function initializeRoomLifecycles(io) {
+  const activeRooms = await Room.find({ status: { $in: ["active", "ending"] } })
+    .select("_id")
+    .lean();
+  for (const room of activeRooms) {
+    scheduleRoomEndIfEmpty(io, room._id.toString());
+  }
+}
+
 export async function joinAuthenticatedSocketRoom(socket, roomId) {
   if (!mongoose.isValidObjectId(roomId)) {
     throw new ApiError(400, "INVALID_ROOM_ID", "Invalid room ID");
   }
   const canonicalRoomId = new mongoose.Types.ObjectId(roomId).toString();
+  if (roomsEnding.has(canonicalRoomId)) {
+    throw new ApiError(409, "ROOM_ENDING", "This room is being closed");
+  }
 
   const isMember = await Room.exists({
     _id: canonicalRoomId,
@@ -231,6 +339,10 @@ export async function joinAuthenticatedSocketRoom(socket, roomId) {
     );
   }
 
+  if (roomsEnding.has(canonicalRoomId)) {
+    throw new ApiError(409, "ROOM_ENDING", "This room is being closed");
+  }
+  cancelScheduledRoomEnd(canonicalRoomId);
   await socket.join(canonicalRoomId);
   return { roomId: canonicalRoomId };
 }
@@ -261,7 +373,7 @@ export default function registerSocketHandlers(io) {
           socket,
           payload?.roomId,
         );
-        await broadcastRoomParticipants(io, result.roomId);
+        await refreshRoomPresence(io, result.roomId);
         acknowledge({ ok: true, ...result });
       } catch (error) {
         if (error instanceof ApiError) {
@@ -287,7 +399,7 @@ export default function registerSocketHandlers(io) {
 
       try {
         const result = await leaveAuthenticatedSocketRoom(socket, payload?.roomId);
-        if (result.left) await broadcastRoomParticipants(io, result.roomId);
+        if (result.left) await refreshRoomPresence(io, result.roomId);
         acknowledgeResult({ ok: true, ...result });
       } catch (error) {
         if (error instanceof ApiError) {
@@ -691,7 +803,7 @@ export default function registerSocketHandlers(io) {
       console.log(`Disconnected: ${socket.id} (${reason})`);
       for (const roomId of socket.data.disconnectingRoomIds ?? []) {
         setTimeout(() => {
-          broadcastRoomParticipants(io, roomId).catch((error) => {
+          refreshRoomPresence(io, roomId).catch((error) => {
             console.error(`Room participant presence update failed for ${roomId}:`, error);
           });
         }, 0);

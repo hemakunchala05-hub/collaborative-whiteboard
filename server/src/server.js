@@ -4,8 +4,9 @@ import mongoose from "mongoose";
 import { Server } from "socket.io";
 import app from "./app.js";
 import connectDB from "./config/db.js";
+import { getAllowedOrigins } from "./config/cors.js";
 import socketAuth from "./sockets/socketAuth.js";
-import registerSocketHandlers from "./sockets/index.js";
+import registerSocketHandlers, { initializeRoomLifecycles } from "./sockets/index.js";
 
 const port = Number(process.env.PORT ?? 3000);
 const jwtSecret = process.env.JWT_SECRET;
@@ -20,7 +21,7 @@ const httpServer = createServer(app);
 
 const io = new Server(httpServer, {
   cors: {
-    origin: "http://localhost:5173", // Change to your frontend's origin if needed
+    origin: getAllowedOrigins(),
   },
 });
 
@@ -30,6 +31,7 @@ registerSocketHandlers(io);
 
 async function startServer() {
   await connectDB();
+  await initializeRoomLifecycles(io);
   await new Promise((resolve, reject) => {
     httpServer.once("error", reject);
     httpServer.listen(port, () => {

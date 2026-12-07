@@ -110,7 +110,7 @@ export const roomSchema = new Schema(
     },
     status: {
       type: String,
-      enum: ["active", "ended"],
+      enum: ["active", "ending", "ended"],
       default: "active",
       required: true,
     },

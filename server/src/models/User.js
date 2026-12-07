@@ -34,6 +34,9 @@ export const userSchema = new Schema(
       default: 0,
       required: true,
     },
+    activeSessionExpiresAt: {
+      type: Date,
+    },
     isActive: {
       type: Boolean,
       default: true,

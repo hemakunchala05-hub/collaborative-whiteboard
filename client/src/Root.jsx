@@ -30,12 +30,14 @@ function AuthScreen({ onLogin, initialError }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState(initialError);
+  const [duplicateLogin, setDuplicateLogin] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const submit = async (event) => {
     event.preventDefault();
     setBusy(true);
     setError("");
+    setDuplicateLogin(false);
     try {
       if (mode === "register") {
         await register({ displayName, email, password });
@@ -43,7 +45,11 @@ function AuthScreen({ onLogin, initialError }) {
       const result = await login({ email, password });
       onLogin(result);
     } catch (requestError) {
-      setError(requestError.message);
+      if (requestError.code === "SESSION_ALREADY_ACTIVE") {
+        setDuplicateLogin(true);
+      } else {
+        setError(requestError.message);
+      }
     } finally {
       setBusy(false);
     }
@@ -58,6 +64,15 @@ function AuthScreen({ onLogin, initialError }) {
         <p className="auth-card__description">
           Sign in to open your saved boards and rooms.
         </p>
+        {duplicateLogin && (
+          <section className="auth-duplicate-session-card" role="alert">
+            <h2>Account already signed in</h2>
+            <p>
+              This account has an active sign-in elsewhere. Sign out there or
+              wait for the session to expire before trying again.
+            </p>
+          </section>
+        )}
         <form className="auth-form" onSubmit={submit}>
           {mode === "register" && (
             <label>
@@ -107,6 +122,7 @@ function AuthScreen({ onLogin, initialError }) {
             onClick={() => {
               setMode((current) => current === "login" ? "register" : "login");
               setError("");
+              setDuplicateLogin(false);
             }}
           >
             {mode === "login" ? "Create an account" : "Sign in"}
@@ -133,6 +149,7 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [joinRoomError, setJoinRoomError] = useState("");
   const [personalBoardName, setPersonalBoardName] = useState("");
   const [roomName, setRoomName] = useState("");
   const [roomCode, setRoomCode] = useState("");
@@ -259,6 +276,7 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
     setBusy(true);
     setError("");
     setNotice("");
+    setJoinRoomError("");
     try {
       const result = await joinRoom(token, roomCode.trim());
       setRoomCode("");
@@ -269,7 +287,13 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
       await loadBoards();
       await onOpen({ ...result.room, boardType: "room", status: "active" });
     } catch (requestError) {
-      setError(requestError.message);
+      if (requestError.code === "ROOM_NOT_FOUND") {
+        setJoinRoomError("This room no longer exists. You are not allowed to join it.");
+      } else if (requestError.code === "ROOM_NOT_ACTIVE") {
+        setJoinRoomError("This room has ended. You are not allowed to join it.");
+      } else {
+        setError(requestError.message);
+      }
     } finally {
       setBusy(false);
     }
@@ -290,11 +314,13 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
     setError("");
     setNotice("");
     try {
-      await leaveRoom(token, activeMeeting.roomId);
+      const result = await leaveRoom(token, activeMeeting.roomId);
       disconnectSocket();
-      setNotice(activeMeeting.role === "host"
-        ? "You left the meeting. It will remain active for everyone else."
-        : "You left the meeting.");
+      setNotice(result.room.status === "ended"
+        ? "The meeting ended because no active members remained."
+        : activeMeeting.role === "host"
+          ? "You left the meeting. It will remain active for everyone else."
+          : "You left the meeting.");
       await loadBoards();
     } catch (requestError) {
       setError(requestError.message);
@@ -396,7 +422,10 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
                 className={roomAction === "create" ? "room-choice-switch__selected" : ""}
                 type="button"
                 aria-pressed={roomAction === "create"}
-                onClick={() => setRoomAction("create")}
+                onClick={() => {
+                  setRoomAction("create");
+                  setJoinRoomError("");
+                }}
               >
                 Create room
               </button>
@@ -404,7 +433,10 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
                 className={roomAction === "join" ? "room-choice-switch__selected" : ""}
                 type="button"
                 aria-pressed={roomAction === "join"}
-                onClick={() => setRoomAction("join")}
+                onClick={() => {
+                  setRoomAction("join");
+                  setJoinRoomError("");
+                }}
               >
                 Join room
               </button>
@@ -431,12 +463,21 @@ function RoomDashboard({ token, user, onOpen, onLogout }) {
                   maxLength={32}
                   placeholder="Room code"
                   value={roomCode}
-                  onChange={(event) => setRoomCode(event.target.value)}
+                  onChange={(event) => {
+                    setRoomCode(event.target.value);
+                    setJoinRoomError("");
+                  }}
                 />
                 <button className="secondary-button" type="submit" disabled={busy || !roomCode.trim()}>
                   Request access
                 </button>
               </form>
+            )}
+            {joinRoomError && (
+              <div className="room-not-found-card" role="alert">
+                <strong>Room unavailable</strong>
+                <span>{joinRoomError}</span>
+              </div>
             )}
           </section>
         </section>
@@ -680,18 +721,32 @@ export default function Root() {
       leaveSocketRoom(roomId);
       setCurrentRoom((current) => current?.roomId === roomId ? null : current);
     };
+    const handleHostUpdated = ({ roomId, hostId }) => {
+      setCurrentRoom((current) => {
+        if (current?.roomId !== roomId) return current;
+        return {
+          ...current,
+          hostId,
+          role: hostId === session?.user.id
+            ? "host"
+            : current.role === "host" ? "participant" : current.role,
+        };
+      });
+    };
     const handleRenamed = ({ roomId, roomName }) => {
       setCurrentRoom((current) => current?.roomId === roomId
         ? { ...current, roomName }
         : current);
     };
     socket.on("room:ended", handleEnded);
+    socket.on("room:host:updated", handleHostUpdated);
     socket.on("room:renamed", handleRenamed);
     return () => {
       socket.off("room:ended", handleEnded);
+      socket.off("room:host:updated", handleHostUpdated);
       socket.off("room:renamed", handleRenamed);
     };
-  }, []);
+  }, [session?.user.id]);
 
   const handleLogin = (result) => {
     sessionStorage.setItem("whiteboard-token", result.token);

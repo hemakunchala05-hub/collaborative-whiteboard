@@ -16,7 +16,9 @@ import { getUserSocketRoom } from "../src/sockets/index.js";
 import {
   acceptRoomRequest,
   assignPresenter,
+  assignRoomHostToConnectedMember,
   createRoomForUser,
+  endRoomIfEmpty,
   endRoomForUser,
   getPendingRequests,
   getDrawingPermission,
@@ -703,7 +705,15 @@ test("leaving removes the user's membership and returns the presenter badge to h
     hostId,
     presenterId: participantId,
     status: "active",
-    members: [participant],
+    members: [
+      {
+        userId: hostId,
+        role: "host",
+        membershipStatus: "accepted",
+        connectionStatus: "online",
+      },
+      participant,
+    ],
     pendingRequests: [{ userId: participantId }],
     async save() {},
   };
@@ -792,8 +802,10 @@ test("host can leave while the room stays active and another member presents", a
     assert.equal(host.connectionStatus, "offline");
     assert.equal(room.hostId.toString(), otherParticipantId.toString());
     assert.equal(host.role, "participant");
+    assert.equal(host.canDraw, false);
     assert.equal(participant.role, "participant");
     assert.equal(otherParticipant.role, "host");
+    assert.equal(otherParticipant.canDraw, true);
     assert.equal(room.presenterId.toString(), otherParticipantId.toString());
     assert.equal(result.newPresenterId, otherParticipantId.toString());
     assert.equal(result.newHostId, otherParticipantId.toString());
@@ -804,6 +816,64 @@ test("host can leave while the room stays active and another member presents", a
     Math.random = previousRandom;
     Board.findOne = previousBoardFindOne;
     PersonalBoard.findOneAndUpdate = previousArchiveUpsert;
+  }
+});
+
+test("a host leaving an otherwise empty room ends it instead of leaving it without a host", async () => {
+  const previousFindById = Room.findById;
+  const previousBoardFindOne = Board.findOne;
+  const previousBoardDeleteOne = Board.deleteOne;
+  const previousRoomDeleteOne = Room.deleteOne;
+  const previousRoomMessageDeleteMany = RoomMessage.deleteMany;
+  const previousArchiveUpsert = PersonalBoard.findOneAndUpdate;
+  const previousArchiveFind = PersonalBoard.find;
+  const roomId = new mongoose.Types.ObjectId();
+  const hostId = new mongoose.Types.ObjectId();
+  const room = {
+    _id: roomId,
+    hostId,
+    presenterId: hostId,
+    status: "active",
+    members: [{
+      userId: hostId,
+      role: "host",
+      membershipStatus: "accepted",
+      connectionStatus: "online",
+    }],
+    pendingRequests: [],
+    async save() {},
+  };
+  let roomDeleted = false;
+  Room.findById = async () => room;
+  Board.findOne = () => ({ lean: async () => null });
+  Board.deleteOne = async () => {};
+  Room.deleteOne = async () => {
+    roomDeleted = true;
+  };
+  RoomMessage.deleteMany = async () => {};
+  PersonalBoard.findOneAndUpdate = async () => {};
+  PersonalBoard.find = () => ({
+    select() {
+      return this;
+    },
+    lean: async () => [{ ownerId: hostId }],
+  });
+
+  try {
+    const result = await leaveRoomForUser(roomId.toString(), hostId.toString());
+
+    assert.equal(result.status, "ended");
+    assert.equal(room.status, "ending");
+    assert.equal(roomDeleted, true);
+    assert.deepEqual(result.archivedUserIds, [hostId.toString()]);
+  } finally {
+    Room.findById = previousFindById;
+    Board.findOne = previousBoardFindOne;
+    Board.deleteOne = previousBoardDeleteOne;
+    Room.deleteOne = previousRoomDeleteOne;
+    RoomMessage.deleteMany = previousRoomMessageDeleteMany;
+    PersonalBoard.findOneAndUpdate = previousArchiveUpsert;
+    PersonalBoard.find = previousArchiveFind;
   }
 });
 
@@ -837,8 +907,41 @@ test("a host who has left cannot continue using host controls", async () => {
   }
 });
 
+test("the sole connected accepted member becomes host when the previous host is offline", async () => {
+  const previousFindOne = Room.findOne;
+  const roomId = new mongoose.Types.ObjectId();
+  const previousHostId = new mongoose.Types.ObjectId();
+  const memberId = new mongoose.Types.ObjectId();
+  const room = {
+    _id: roomId,
+    hostId: previousHostId,
+    members: [
+      { userId: previousHostId, role: "host", membershipStatus: "accepted" },
+      { userId: memberId, role: "participant", membershipStatus: "accepted" },
+    ],
+    async save() {},
+  };
+  Room.findOne = async () => room;
+
+  try {
+    const result = await assignRoomHostToConnectedMember(roomId.toString(), [
+      memberId.toString(),
+    ]);
+
+    assert.equal(result.hostId, memberId.toString());
+    assert.equal(room.hostId.toString(), memberId.toString());
+    assert.equal(room.members[0].role, "participant");
+    assert.equal(room.members[1].role, "host");
+    assert.equal(room.members[0].canDraw, false);
+    assert.equal(room.members[1].canDraw, true);
+  } finally {
+    Room.findOne = previousFindOne;
+  }
+});
+
 test("ending a room archives a personal copy for retained members and removes shared data", async () => {
   const previousFindById = Room.findById;
+  const previousFindOneAndUpdate = Room.findOneAndUpdate;
   const previousRoomDeleteOne = Room.deleteOne;
   const previousRoomMessageDeleteMany = RoomMessage.deleteMany;
   const previousBoardFindOne = Board.findOne;
@@ -868,6 +971,16 @@ test("ending a room archives a personal copy for retained members and removes sh
   let boardDeleted = false;
   let roomMessagesDeleted = false;
   Room.findById = async () => room;
+  Room.findOneAndUpdate = async (filter, update) => {
+    assert.deepEqual(filter, {
+      _id: roomId,
+      hostId: hostId.toString(),
+      status: "active",
+    });
+    assert.deepEqual(update, { $set: { status: "ending" } });
+    room.status = "ending";
+    return room;
+  };
   Room.deleteOne = async (filter) => {
     assert.deepEqual(filter, { _id: roomId });
     roomDeleted = true;
@@ -928,10 +1041,75 @@ test("ending a room archives a personal copy for retained members and removes sh
     assert.equal(roomMessagesDeleted, true);
   } finally {
     Room.findById = previousFindById;
+    Room.findOneAndUpdate = previousFindOneAndUpdate;
     Room.deleteOne = previousRoomDeleteOne;
     RoomMessage.deleteMany = previousRoomMessageDeleteMany;
     Board.findOne = previousBoardFindOne;
     Board.deleteOne = previousBoardDeleteOne;
+    PersonalBoard.findOneAndUpdate = previousArchiveUpsert;
+    PersonalBoard.find = previousArchiveFind;
+  }
+});
+
+test("an empty room can be claimed and ended without a host", async () => {
+  const previousFindOneAndUpdate = Room.findOneAndUpdate;
+  const previousFindOne = Room.findOne;
+  const roomId = new mongoose.Types.ObjectId();
+  const hostId = new mongoose.Types.ObjectId();
+  const room = {
+    _id: roomId,
+    hostId,
+    status: "active",
+    members: [{
+      userId: hostId,
+      membershipStatus: "accepted",
+    }],
+    pendingRequests: [],
+  };
+  let roomDeleted = false;
+  let updateFilter;
+  Room.findOneAndUpdate = async (filter, update) => {
+    updateFilter = filter;
+    assert.deepEqual(update, { $set: { status: "ending" } });
+    room.status = "ending";
+    return room;
+  };
+  Room.findOne = async () => null;
+  const previousBoardFindOne = Board.findOne;
+  const previousBoardDeleteOne = Board.deleteOne;
+  const previousRoomDeleteOne = Room.deleteOne;
+  const previousRoomMessageDeleteMany = RoomMessage.deleteMany;
+  const previousArchiveUpsert = PersonalBoard.findOneAndUpdate;
+  const previousArchiveFind = PersonalBoard.find;
+  Board.findOne = () => ({ lean: async () => null });
+  Board.deleteOne = async () => {};
+  Room.deleteOne = async () => {
+    roomDeleted = true;
+  };
+  RoomMessage.deleteMany = async () => {};
+  PersonalBoard.findOneAndUpdate = async () => {};
+  PersonalBoard.find = () => ({
+    select() {
+      return this;
+    },
+    lean: async () => [{ ownerId: hostId }],
+  });
+
+  try {
+    const result = await endRoomIfEmpty(roomId.toString());
+
+    assert.deepEqual(updateFilter, { _id: roomId.toString(), status: "active" });
+    assert.equal(result.status, "ended");
+    assert.ok(result.userIds.includes(hostId.toString()));
+    assert.deepEqual(result.archivedUserIds, [hostId.toString()]);
+    assert.equal(roomDeleted, true);
+  } finally {
+    Room.findOneAndUpdate = previousFindOneAndUpdate;
+    Room.findOne = previousFindOne;
+    Board.findOne = previousBoardFindOne;
+    Board.deleteOne = previousBoardDeleteOne;
+    Room.deleteOne = previousRoomDeleteOne;
+    RoomMessage.deleteMany = previousRoomMessageDeleteMany;
     PersonalBoard.findOneAndUpdate = previousArchiveUpsert;
     PersonalBoard.find = previousArchiveFind;
   }

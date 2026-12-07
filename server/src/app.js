@@ -4,10 +4,11 @@ import authRoutes from "./routes/authRoutes.js";
 import personalBoardRoutes from "./routes/personalBoardRoutes.js";
 import roomRoutes from "./routes/roomRoutes.js";
 import errorMiddleware from "./middleware/errorMiddleware.js";
+import { getAllowedOrigins } from "./config/cors.js";
 
 const app = express();
 
-app.use(cors({ origin: "http://localhost:5173" }));
+app.use(cors({ origin: getAllowedOrigins() }));
 app.put(
   "/api/rooms/:roomId/board",
   express.json({ limit: "15mb" }),
