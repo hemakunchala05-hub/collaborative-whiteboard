@@ -249,6 +249,7 @@ export default function InfiniteCanvas({
 }) {
   const containerRef = useRef(null);
   const stageRef = useRef(null);
+  const pinchGestureRef = useRef(null);
   const [size, setSize] = useState({ width: 1, height: 1 });
   const [draft, setDraft] = useState(null);
   const [draftStroke, setDraftStroke] = useState(null);
@@ -554,6 +555,85 @@ export default function InfiniteCanvas({
     } else if (tool === "select") {
       setSelectedIds([]);
     }
+  };
+
+  const getTouchGesture = (event) => {
+    const touches = event.evt.touches;
+    const container = containerRef.current;
+    if (touches.length < 2 || !container) return null;
+
+    const rect = container.getBoundingClientRect();
+    const first = touches[0];
+    const second = touches[1];
+    return {
+      center: {
+        x: (first.clientX + second.clientX) / 2 - rect.left,
+        y: (first.clientY + second.clientY) / 2 - rect.top,
+      },
+      distance: Math.max(
+        1,
+        Math.hypot(
+          second.clientX - first.clientX,
+          second.clientY - first.clientY,
+        ),
+      ),
+    };
+  };
+
+  const handleTouchStart = (event) => {
+    const gesture = getTouchGesture(event);
+    if (!gesture) {
+      if (!pinchGestureRef.current) handleMouseDown(event);
+      return;
+    }
+
+    event.evt.preventDefault();
+    if (pinchGestureRef.current) return;
+
+    pinchGestureRef.current = { ...gesture, view };
+    setDraft(null);
+    setDraftStroke(null);
+    setDraftConnector(null);
+    setConnectorAnchorDraft(null);
+    if (draftStroke?.type === "laser") {
+      onLaserEnd?.(draftStroke.id, laserDuration * 1000);
+    }
+    eraserActiveRef.current = false;
+    lastEraserPointRef.current = null;
+    onPresenterCursorEnd?.();
+  };
+
+  const handleTouchMove = (event) => {
+    const gesture = getTouchGesture(event);
+    const initialGesture = pinchGestureRef.current;
+    if (!gesture || !initialGesture) {
+      if (event.evt.touches.length < 2) handleMouseMove(event);
+      return;
+    }
+
+    event.evt.preventDefault();
+    const nextScale = clampScale(
+      initialGesture.view.scale * gesture.distance / initialGesture.distance,
+    );
+    const worldX = (
+      initialGesture.center.x - initialGesture.view.x
+    ) / initialGesture.view.scale;
+    const worldY = (
+      initialGesture.center.y - initialGesture.view.y
+    ) / initialGesture.view.scale;
+    onViewChange({
+      scale: nextScale,
+      x: gesture.center.x - worldX * nextScale,
+      y: gesture.center.y - worldY * nextScale,
+    });
+  };
+
+  const handleTouchEnd = (event) => {
+    if (pinchGestureRef.current) {
+      if (event.evt.touches.length < 2) pinchGestureRef.current = null;
+      return;
+    }
+    handleMouseUp();
   };
 
   const handleMouseMove = (event) => {
@@ -1022,9 +1102,9 @@ export default function InfiniteCanvas({
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
-        onTouchStart={handleMouseDown}
-        onTouchMove={handleMouseMove}
-        onTouchEnd={handleMouseUp}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
         onContextMenu={(event) => event.evt.preventDefault()}
         className={tool === "hand" ? "canvas-stage canvas-stage--grabbing" : "canvas-stage"}
       >

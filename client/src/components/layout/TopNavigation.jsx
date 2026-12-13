@@ -212,6 +212,7 @@ export default function TopNavigation({
           <button
             className="export-button"
             type="button"
+            aria-label="Export board"
             aria-haspopup="menu"
             aria-expanded={exportMenuOpen}
             onClick={() => setExportMenuOpen((open) => !open)}
