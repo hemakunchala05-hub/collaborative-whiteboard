@@ -3,6 +3,7 @@ services:
     name: collaborative-whiteboard-api
     runtime: node
     rootDir: server
+    plan: free
     buildCommand: npm ci
     startCommand: npm start
     healthCheckPath: /health
